@@ -6,7 +6,10 @@ import PremiumTermsPage from "@/app/premium-terms/page";
 import { vi } from "vitest";
 
 vi.mock("@/lib/revenue-experiment", () => ({ premiumPaidCheckoutEnabled: vi.fn(() => true) }));
-vi.mock("next/navigation", () => ({ notFound: vi.fn(() => { throw new Error("NEXT_NOT_FOUND"); }) }));
+vi.mock("next/navigation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("next/navigation")>()),
+  notFound: vi.fn(() => { throw new Error("NEXT_NOT_FOUND"); }),
+}));
 
 describe("premium terms page", () => {
   it("is hidden while paid checkout is disabled", async () => {
