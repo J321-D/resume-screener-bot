@@ -55,27 +55,40 @@ class CheckoutConfig:
     signing_secret: bytes
     return_url: str
     cancel_url: str
+    support_email: str = ""
 
     @classmethod
     def from_env(cls, environ: dict | None = None) -> "CheckoutConfig":
         e = os.environ if environ is None else environ
-        env = e.get("PAYPAL_ENV", "sandbox")
         enabled = e.get("PREMIUM_CHECKOUT_ENABLED") == "1"
+        env = e.get("PAYPAL_ENV", "sandbox")
+        if not enabled:
+            return cls(False, env if env in PAYPAL_BASES else "sandbox", "", "", b"", "", "", "")
         if env not in PAYPAL_BASES:
             raise RuntimeError("PAYPAL_ENV must be 'sandbox' or 'live'")
         if env == "live" and e.get("PREMIUM_LIVE_APPROVED") != "1":
             enabled = False  # live money requires an explicit owner approval flag
+        if env == "sandbox" and e.get("PREMIUM_SANDBOX_ALLOWED") != "1":
+            enabled = False  # sandbox buyers pay with fake money: never on a public production deployment
+        if not enabled:
+            return cls(False, env, "", "", b"", "", "", "")
         secret = e.get("PREMIUM_SIGNING_SECRET", "")
-        if enabled and len(secret) < 32:
+        required = {"PAYPAL_CLIENT_ID": e.get("PAYPAL_CLIENT_ID", ""), "PAYPAL_CLIENT_SECRET": e.get("PAYPAL_CLIENT_SECRET", ""),
+                    "PREMIUM_RETURN_URL": e.get("PREMIUM_RETURN_URL", ""), "PREMIUM_CANCEL_URL": e.get("PREMIUM_CANCEL_URL", ""),
+                    "PREMIUM_SUPPORT_EMAIL": e.get("PREMIUM_SUPPORT_EMAIL", "")}
+        missing = [k for k, v in required.items() if not v]
+        if missing:
+            raise RuntimeError(f"checkout enabled but missing: {', '.join(missing)}")
+        if len(secret) < 32:
             raise RuntimeError("PREMIUM_SIGNING_SECRET must be at least 32 characters when checkout is enabled")
-        return cls(enabled, env, e.get("PAYPAL_CLIENT_ID", ""), e.get("PAYPAL_CLIENT_SECRET", ""),
-                   secret.encode(), e.get("PREMIUM_RETURN_URL", ""), e.get("PREMIUM_CANCEL_URL", ""))
+        return cls(True, env, required["PAYPAL_CLIENT_ID"], required["PAYPAL_CLIENT_SECRET"], secret.encode(),
+                   required["PREMIUM_RETURN_URL"], required["PREMIUM_CANCEL_URL"], required["PREMIUM_SUPPORT_EMAIL"])
 
 
 def analysis_digest(cfg: CheckoutConfig, mode: str, resume_texts: list[str], jd_text: str) -> str:
     parts = [mode, *[hashlib.sha256(t.encode()).hexdigest() for t in resume_texts],
              "JD", hashlib.sha256(jd_text.encode()).hexdigest()]
-    return hmac.new(cfg.signing_secret, "|".join(parts).encode(), hashlib.sha256).hexdigest()[:32]
+    return hmac.new(cfg.signing_secret, ("digest-v1|" + "|".join(parts)).encode(), hashlib.sha256).hexdigest()[:32]
 
 
 def _b64(data: bytes) -> str:
@@ -89,21 +102,21 @@ def _unb64(text: str) -> bytes:
 def issue_delivery_token(cfg: CheckoutConfig, order_id: str, digest: str, now: float | None = None) -> str:
     body = _b64(json.dumps({"o": order_id, "d": digest, "x": int((now or time.time()) + TOKEN_TTL_SECONDS)},
                            separators=(",", ":")).encode())
-    sig = _b64(hmac.new(cfg.signing_secret, body.encode(), hashlib.sha256).digest())
+    sig = _b64(hmac.new(cfg.signing_secret, ("token-v1|" + body).encode(), hashlib.sha256).digest())
     return f"{body}.{sig}"
 
 
 def read_delivery_token(cfg: CheckoutConfig, token: str, now: float | None = None) -> dict:
     try:
         body, sig = token.split(".", 1)
-        expected = _b64(hmac.new(cfg.signing_secret, body.encode(), hashlib.sha256).digest())
+        expected = _b64(hmac.new(cfg.signing_secret, ("token-v1|" + body).encode(), hashlib.sha256).digest())
         if not hmac.compare_digest(sig, expected):
             raise ValueError
         claims = json.loads(_unb64(body))
     except Exception:
         raise CheckoutError(403, "INVALID_TOKEN", "This download link is not valid.") from None
     if claims.get("x", 0) < (now or time.time()):
-        raise CheckoutError(410, "TOKEN_EXPIRED", "This download link has expired. Contact support with your PayPal receipt.")
+        raise CheckoutError(410, "TOKEN_EXPIRED", "This download link has expired. Use \"Already paid?\" with your recovery code to get a new one.")
     return claims
 
 
@@ -132,11 +145,15 @@ def verify_paid_order(order: dict, digest: str) -> str:
     return str(cap.get("id"))
 
 
-def _issue(r: httpx.Response) -> str | None:
+def _issue(r: httpx.Response) -> str | None:  # noqa: D401
     try:
         return (r.json().get("details") or [{}])[0].get("issue")
     except Exception:
         return None
+
+
+STATUS_UNKNOWN = ("PayPal did not answer in time, so the payment status is unknown. Do not pay again: "
+                  "use \"I approved it, get my report\" or \"Already paid?\" with your recovery code in a minute.")
 
 
 class PayPalClient:
@@ -145,19 +162,30 @@ class PayPalClient:
     def __init__(self, cfg: CheckoutConfig, http: httpx.Client | None = None):
         self.cfg, self.base = cfg, PAYPAL_BASES[cfg.env]
         self.http = http or httpx.Client(timeout=20)
+        self._access: tuple[str, float] | None = None
 
     def _token(self) -> str:
-        r = self.http.post(f"{self.base}/v1/oauth2/token", data={"grant_type": "client_credentials"},
-                           auth=(self.cfg.client_id, self.cfg.client_secret))
+        if self._access and self._access[1] > time.time() + 60:
+            return self._access[0]
+        r = self._send("POST", "/v1/oauth2/token", data={"grant_type": "client_credentials"},
+                       auth=(self.cfg.client_id, self.cfg.client_secret))
         if r.status_code != 200:
-            raise CheckoutError(503, "PAYMENTS_UNAVAILABLE", "Payments are temporarily unavailable.")
-        return r.json()["access_token"]
+            raise CheckoutError(503, "PAYMENTS_UNAVAILABLE", "Payments are temporarily unavailable. You have not been charged.")
+        body = r.json()
+        self._access = (body["access_token"], time.time() + float(body.get("expires_in", 300)))
+        return self._access[0]
+
+    def _send(self, method: str, path: str, **kw) -> httpx.Response:
+        try:
+            return self.http.request(method, f"{self.base}{path}", **kw)
+        except httpx.HTTPError:
+            raise CheckoutError(503, "PAYMENT_STATUS_UNKNOWN", STATUS_UNKNOWN) from None
 
     def _call(self, method: str, path: str, *, body: dict | None = None, request_id: str | None = None) -> httpx.Response:
         headers = {"Authorization": f"Bearer {self._token()}", "Content-Type": "application/json"}
         if request_id:
             headers["PayPal-Request-Id"] = request_id  # PayPal-side idempotency for retries
-        return self.http.request(method, f"{self.base}{path}", json=body, headers=headers)
+        return self._send(method, path, json=body, headers=headers)
 
     def create_order(self, digest: str) -> dict:
         body = {"intent": "CAPTURE", "purchase_units": [{
@@ -166,10 +194,16 @@ class PayPalClient:
             "payment_source": {"paypal": {"experience_context": {
                 "brand_name": "Resume Keyword Screener", "shipping_preference": "NO_SHIPPING",
                 "user_action": "PAY_NOW", "return_url": self.cfg.return_url, "cancel_url": self.cfg.cancel_url}}}}
-        r = self._call("POST", "/v2/checkout/orders", body=body, request_id=f"create-{digest}")
+        # No PayPal-Request-Id here: replaying it would return an already-completed order without an approval link.
+        try:
+            r = self._call("POST", "/v2/checkout/orders", body=body)
+        except CheckoutError as e:
+            if e.code == "PAYMENT_STATUS_UNKNOWN":  # nothing can have been charged before approval
+                raise CheckoutError(503, "PAYMENTS_UNAVAILABLE", "Could not reach PayPal. You have not been charged.") from None
+            raise
         if r.status_code not in (200, 201):
             if _issue(r) == "DUPLICATE_INVOICE_ID":
-                raise CheckoutError(409, "ALREADY_PURCHASED", "These documents were already purchased. Use your original download link or contact support with your PayPal receipt.")
+                raise CheckoutError(409, "ALREADY_PURCHASED", "These documents were already purchased. Use \"Already paid?\" with your recovery code.")
             raise CheckoutError(502, "ORDER_FAILED", "Could not start checkout. You have not been charged.")
         order = r.json()
         approve = next((l["href"] for l in order.get("links", []) if l.get("rel") in ("payer-action", "approve")), None)
@@ -180,18 +214,24 @@ class PayPalClient:
     def get_order(self, order_id: str) -> dict:
         r = self._call("GET", f"/v2/checkout/orders/{order_id}")
         if r.status_code == 404:
-            raise CheckoutError(404, "ORDER_NOT_FOUND", "Payment not found.")
+            raise CheckoutError(404, "ORDER_NOT_FOUND", "Payment not found. Check the recovery code.")
         if r.status_code != 200:
-            raise CheckoutError(503, "PAYMENTS_UNAVAILABLE", "Payments are temporarily unavailable.")
+            raise CheckoutError(503, "PAYMENT_STATUS_UNKNOWN", STATUS_UNKNOWN)
         return r.json()
 
-    def capture(self, order_id: str) -> dict:
+    def capture_and_fetch(self, order_id: str) -> dict:
+        """Capture (idempotent), then ALWAYS return the full GET order, whose shape carries custom_id.
+
+        The capture response may be minimal and omit custom_id, so verification never relies on it.
+        """
         r = self._call("POST", f"/v2/checkout/orders/{order_id}/capture", body={}, request_id=f"capture-{order_id}")
-        if r.status_code in (200, 201):
-            return r.json()
-        issue = _issue(r)
-        if issue == "ORDER_ALREADY_CAPTURED":
-            return self.get_order(order_id)  # idempotent: a retried capture returns the existing result
-        if issue == "DUPLICATE_INVOICE_ID":
-            raise CheckoutError(409, "ALREADY_PURCHASED", "These documents were already purchased. Use your original download link or contact support with your PayPal receipt.")
-        raise CheckoutError(402, "CAPTURE_FAILED", "PayPal did not complete the payment. You have not been charged.")
+        if r.status_code not in (200, 201):
+            issue = _issue(r)
+            if issue == "DUPLICATE_INVOICE_ID":
+                raise CheckoutError(409, "ALREADY_PURCHASED", "These documents were already purchased. Use \"Already paid?\" with your earlier recovery code; this second order was not charged.")
+            if issue in ("ORDER_NOT_APPROVED", "PAYER_ACTION_REQUIRED"):
+                raise CheckoutError(402, "NOT_APPROVED", "PayPal has not received your approval yet. Finish in the PayPal tab, then try again. You have not been charged.")
+            if issue not in ("ORDER_ALREADY_CAPTURED",) and r.status_code < 500:
+                raise CheckoutError(402, "CAPTURE_FAILED", "PayPal declined the payment. You have not been charged.")
+            # 5xx or already captured: fall through and read the authoritative state.
+        return self.get_order(order_id)

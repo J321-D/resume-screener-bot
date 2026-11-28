@@ -24,8 +24,14 @@ def get_config() -> CheckoutConfig:
     return CheckoutConfig.from_env()
 
 
+_CLIENTS: dict[tuple, PayPalClient] = {}
+
+
 def get_paypal(cfg: CheckoutConfig = Depends(get_config)) -> PayPalClient:
-    return PayPalClient(cfg)
+    key = (cfg.env, cfg.client_id)
+    if key not in _CLIENTS:  # one pooled HTTP client and cached OAuth token per credential set
+        _CLIENTS[key] = PayPalClient(cfg)
+    return _CLIENTS[key]
 
 
 def _enabled(cfg: CheckoutConfig) -> None:
@@ -40,6 +46,8 @@ def _err(e: CheckoutError) -> JSONResponse:
 
 async def _documents(mode, resume_text, jd_text, resumes, jd_file):
     docs = await prepare_documents(resumes or [], jd_file, resume_text, jd_text)
+    if len(docs.resumes) != 1:
+        raise CheckoutError(400, "ONE_RESUME_ONLY", "The premium review covers exactly one résumé. Analyze one résumé at a time.")
     return docs, [d.text for d in docs.resumes], docs.job_description.text
 
 
@@ -63,6 +71,7 @@ async def preview(
             "priority_items_preview": list(plan.priority_review_items[:PREVIEW_ITEMS]),
             "strength_items_total": len(plan.represented_strength_items),
             "sandbox": cfg.env == "sandbox",
+            "support_email": cfg.support_email,
         }, headers={"Cache-Control": "no-store"})
     except CheckoutError as e:
         return _err(e)
@@ -87,7 +96,7 @@ async def capture(order_id: Annotated[str, Form()], analysis_digest_: Annotated[
         _enabled(cfg)
         if not ORDER_ID_RE.fullmatch(order_id) or not DIGEST_RE.fullmatch(analysis_digest_):
             raise CheckoutError(400, "BAD_REQUEST", "Invalid payment reference.")
-        result = await run_in_threadpool(paypal.capture, order_id)
+        result = await run_in_threadpool(paypal.capture_and_fetch, order_id)
         verify_paid_order(result, analysis_digest_)
         return JSONResponse({"delivery_token": issue_delivery_token(cfg, order_id, analysis_digest_)},
                             headers={"Cache-Control": "no-store"})

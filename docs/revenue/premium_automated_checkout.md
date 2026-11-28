@@ -9,11 +9,14 @@ made, and Jeffrey approves live mode.
 2. `POST /api/v1/premium/preview`: prioritized-item counts plus the first 2 items, and an **analysis digest**
    = HMAC(`PREMIUM_SIGNING_SECRET`, mode + SHA-256 of each document). It identifies the documents without revealing them.
 3. `POST /api/v1/premium/order`: PayPal Orders v2, exactly $9.00 USD, `custom_id`=digest,
-   `invoice_id`=`RKS-<digest>`. PayPal rejects a second paid order for the same invoice id (**duplicate-payment
-   prevention**). `PayPal-Request-Id` makes retries idempotent.
+   `invoice_id`=`RKS-<digest>`. PayPal rejects a second order for the same invoice id **only if the PayPal account
+   blocks duplicate invoice IDs** (Account Settings → Payments / "block accidental payments"); turning that on is an owner step,
+   and the sandbox run records whether it is active. Terms promise only that accidental duplicates are refunded. No
+   `PayPal-Request-Id` on create (replaying it would return a completed order without an approval link).
 4. The buyer approves in a new tab. The original tab keeps the documents in memory only, with no browser storage.
-5. `POST /api/v1/premium/capture`: server-side capture and **verification** (status COMPLETED, one capture,
-   9.00 USD, custom_id == digest). A retried capture returns the existing result. It returns an HMAC-signed
+5. `POST /api/v1/premium/capture`: server-side capture, then **always a GET of the order** (PayPal's minimal capture
+   response omits custom_id), then verification (status COMPLETED, one capture, 9.00 USD, custom_id == digest).
+   Timeouts or 5xx report "status unknown, do not pay again" and the retry/recovery path re-reads the order. It returns an HMAC-signed
    delivery token (order id, digest, 7-day expiry).
 6. `POST /api/v1/premium/report`: verifies the token, recomputes the digest from the re-sent documents, re-checks
    the order with PayPal (**refunded/reversed payments are refused**), then streams the PDF (`no-store`). Re-download is idempotent.
@@ -25,7 +28,9 @@ made, and Jeffrey approves live mode.
 | --- | --- |
 | Buyer abandons PayPal | Order never captured, no charge |
 | Capture fails / not approved | 402, no charge; buyer can retry |
-| Report generation fails after payment | Retry button (token stays valid); else refund via `scripts/premium_admin.py refund` |
+| Report generation fails after payment | Retry button (token stays valid); else refund via `scripts/premium_admin.py refund --capture-id <PayPal Transaction ID>` |
+| PayPal timeout / 5xx during capture | "Payment status unknown; do not pay again"; retry re-reads the authoritative order |
+| Popup blocked | Tab is opened inside the click; a visible "Open PayPal" link is always shown |
 | Tab closed after paying | Recovery code flow |
 | Refund / reversal | Report endpoint refuses that payment from then on |
 | Documents changed after payment | 403: payment unlocks only the documents it was bought for |
@@ -53,8 +58,10 @@ Recommendation: launch on PayPal (no new account). Re-evaluate Stripe if fees on
 
 ## Environment
 API: `PREMIUM_CHECKOUT_ENABLED=1`, `PAYPAL_ENV=sandbox|live`, `PREMIUM_LIVE_APPROVED=1` (live only),
-`PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PREMIUM_SIGNING_SECRET` (>=32 chars), `PREMIUM_RETURN_URL`
-(`https://<frontend>/premium-return`), `PREMIUM_CANCEL_URL`.
+`PREMIUM_SANDBOX_ALLOWED=1` (sandbox only; **never on the public production deployment**, because sandbox buyers pay
+with fake money), `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PREMIUM_SIGNING_SECRET` (>=32 chars),
+`PREMIUM_RETURN_URL` (`https://<frontend>/premium-return`), `PREMIUM_CANCEL_URL`, `PREMIUM_SUPPORT_EMAIL` (shown to
+buyers; the real support/refund channel). Enabled-but-incomplete config refuses to start.
 Frontend: `NEXT_PUBLIC_PREMIUM_AUTOMATED_CHECKOUT=1`.
 
 ## Owner steps (in order)
@@ -64,3 +71,8 @@ Frontend: `NEXT_PUBLIC_PREMIUM_AUTOMATED_CHECKOUT=1`.
 2. Choose compliant hosting (above).
 3. Independent exact-head review of this PR.
 4. Approve live: set live credentials, `PAYPAL_ENV=live`, `PREMIUM_LIVE_APPROVED=1`, then turn on both flags. Rollback: unset either flag (every endpoint returns 404).
+
+## Known limits (accepted for launch volume)
+* `/premium/order` has no rate limit; abuse only creates unpaid PayPal orders (no charge, no cost).
+* One review per résumé/job/mode combination; a different analysis mode is a different purchase.
+* Each premium request re-reads PayPal; at launch volume this is well within PayPal's limits.

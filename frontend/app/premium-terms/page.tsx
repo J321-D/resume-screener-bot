@@ -24,21 +24,23 @@ export default function PremiumTermsPage() {
         <h1>Terms for the optional $9 review.</h1>
         <p>The free screener stays free. These terms apply only if you buy the one-time review.</p>
         <h2>What you get</h2>
-        <p>A PDF for one résumé and one job description: prioritized review items, evidence-backed strengths and the
+        <p>A PDF for one résumé, one job description and one analysis mode: prioritized review items, evidence-backed strengths and the
           deterministic keyword-coverage result. It measures keyword overlap. It does not predict interviews, hiring
           decisions or applicant-tracking-system outcomes, and it does not rewrite your résumé.</p>
         <h2>Price and payment</h2>
-        <p>$9.00 USD, one time, no subscription, processed by PayPal. Payment is tied to the exact documents analyzed,
-          so the same documents cannot be charged twice.</p>
+        <p>$9.00 USD, one time, no subscription, processed by PayPal. Each payment is tied to the exact résumé, job
+          description and analysis mode analyzed. If you are accidentally charged twice for the same documents, the
+          duplicate is refunded.</p>
         <h2>Delivery</h2>
         <p>After you approve the payment in PayPal, return to the tab where you ran the analysis. The server confirms
           the payment with PayPal and the PDF downloads in that tab, usually within a minute. You can download it again
-          from the same tab. If that tab was closed, run the free analysis again with the same files and enter the
-          recovery code shown on the PayPal return page.</p>
+          from the same tab. If that tab was closed, run the free analysis again with the same files and analysis mode and
+          enter the recovery code shown on the PayPal return page. A recovery code keeps working for a paid order.</p>
         <h2>Refunds</h2>
         <ul>
-          <li>If the report cannot be generated after a confirmed payment, reply to your PayPal receipt and the payment is refunded in full.</li>
-          <li>Otherwise you may request a refund within 7 days of purchase by replying to your PayPal receipt.</li>
+          <li>If the report cannot be generated after a confirmed payment, email the support address shown at checkout
+            with your recovery code (PayPal order ID) or PayPal transaction ID, and the payment is refunded in full.</li>
+          <li>Otherwise you may request a refund within 7 days of purchase at the same address.</li>
         </ul>
         <p>Refunds are issued through PayPal to the original payment method. A refunded payment can no longer unlock the report.</p>
         <h2>Your data</h2>

@@ -14,14 +14,17 @@ import { premiumAutomatedCheckoutEnabled } from "@/lib/revenue-experiment";
 
 const inputs = { analysisMode: "Skills-focused analysis", resumeFiles: [], resumeText: "r", jobFile: null, jobText: "j" } as never;
 
+let tabStub: { opener: unknown; location: { href: string }; close: ReturnType<typeof vi.fn> };
+
 describe("automated premium checkout", () => {
   beforeEach(() => {
     api.premiumPreview.mockResolvedValue({ analysis_digest: "a".repeat(32), price_usd: "9.00", priority_items_total: 7,
-      priority_items_preview: ["Review GMP", "Review DOE"], strength_items_total: 4, sandbox: true });
+      priority_items_preview: ["Review GMP", "Review DOE"], strength_items_total: 4, sandbox: true, support_email: "help@example.com" });
     api.premiumCreateOrder.mockResolvedValue({ order_id: "ORDER000001", approve_url: "https://www.sandbox.paypal.com/checkoutnow?token=ORDER000001" });
     api.premiumCapture.mockResolvedValue({ delivery_token: "tok" });
     api.premiumReport.mockResolvedValue(new Blob(["%PDF"], { type: "application/pdf" }));
-    vi.spyOn(window, "open").mockReturnValue(null);
+    tabStub = { opener: {}, location: { href: "" }, close: vi.fn() };
+    vi.spyOn(window, "open").mockReturnValue(tabStub as unknown as Window);
     globalThis.URL.createObjectURL = vi.fn(() => "blob:x");
     globalThis.URL.revokeObjectURL = vi.fn();
   });
@@ -39,7 +42,10 @@ describe("automated premium checkout", () => {
     expect(await screen.findByText(/7 prioritized review items/)).toBeInTheDocument();
     expect(screen.getByText(/SANDBOX TEST MODE/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Pay \$9 with PayPal/ }));
-    await waitFor(() => expect(window.open).toHaveBeenCalledWith(expect.stringContaining("sandbox.paypal.com"), "_blank", "noopener"));
+    expect(window.open).toHaveBeenCalledWith("about:blank", "_blank");  // opened synchronously inside the click
+    await waitFor(() => expect(tabStub.location.href).toContain("sandbox.paypal.com"));
+    expect(tabStub.opener).toBeNull();
+    expect(screen.getByRole("link", { name: "help@example.com" })).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: /get my report/ }));
     await waitFor(() => expect(api.premiumReport).toHaveBeenCalledWith(inputs, "tok"));
     expect(api.premiumCapture).toHaveBeenCalledWith("ORDER000001", "a".repeat(32));
@@ -67,6 +73,31 @@ describe("automated premium checkout", () => {
     await waitFor(() => expect(api.premiumCapture).toHaveBeenCalledWith("ORDER000009", "a".repeat(32)));
     await waitFor(() => expect(api.premiumReport).toHaveBeenCalledWith(inputs, "tok"));
     expect(api.premiumCreateOrder).not.toHaveBeenCalled();
+  });
+
+  it("never starts two captures at once", async () => {
+    let release!: (v: { delivery_token: string }) => void;
+    api.premiumCapture.mockImplementationOnce(() => new Promise((r) => { release = r; }));
+    render(<PremiumAutomatedCheckout inputs={inputs} stale={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Pay \$9/ }));
+    const button = await screen.findByRole("button", { name: /get my report/ });
+    fireEvent.click(button);
+    fireEvent.click(button);
+    release({ delivery_token: "tok" });
+    await waitFor(() => expect(api.premiumReport).toHaveBeenCalled());
+    expect(api.premiumCapture).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows a fallback PayPal link and never claims 'not charged' on network failure", async () => {
+    vi.mocked(window.open).mockReturnValue(null);
+    api.premiumCapture.mockRejectedValueOnce({ code: "network_error", message: "The analysis service is unavailable." });
+    render(<PremiumAutomatedCheckout inputs={inputs} stale={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Pay \$9/ }));
+    expect(await screen.findByRole("link", { name: "Open PayPal" })).toHaveAttribute("href", expect.stringContaining("sandbox.paypal.com"));
+    fireEvent.click(screen.getByRole("button", { name: /get my report/ }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/do not pay again/i);
+    expect(alert).not.toHaveTextContent(/not been charged/i);
   });
 
   it("renders nothing for stale results", () => {

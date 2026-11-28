@@ -110,6 +110,7 @@ export interface PremiumPreview {
   priority_items_preview: string[];
   strength_items_total: number;
   sandbox: boolean;
+  support_email: string;
 }
 
 async function premiumJson<T>(path: string, body: FormData, signal?: AbortSignal): Promise<T> {
@@ -120,7 +121,7 @@ async function premiumJson<T>(path: string, body: FormData, signal?: AbortSignal
       throw { code: payload.error?.code ?? "premium_error", message: payload.error?.message ?? "Checkout failed." } satisfies PublicError;
     } catch (error) {
       if (error && typeof error === "object" && "code" in error) throw error;
-      throw { code: "premium_error", message: "Checkout failed. You have not been charged." } satisfies PublicError;
+      throw { code: "premium_error", message: "Something went wrong and the payment status could not be confirmed. If you approved a payment, do not pay again: retry or use your recovery code." } satisfies PublicError;
     }
   }
   return await response.json() as T;

@@ -26,13 +26,12 @@ from api.services.premium_checkout import CheckoutConfig, PayPalClient  # noqa: 
 
 
 def _client(env: str) -> PayPalClient:
-    e = dict(os.environ, PAYPAL_ENV=env, PREMIUM_CHECKOUT_ENABLED="1",
-             PREMIUM_LIVE_APPROVED=os.environ.get("PREMIUM_LIVE_APPROVED", ""))
-    e.setdefault("PREMIUM_SIGNING_SECRET", "x" * 32)
-    cfg = CheckoutConfig.from_env(e)
-    if not (cfg.client_id and cfg.client_secret):
+    if env == "live" and os.environ.get("PREMIUM_LIVE_APPROVED") != "1":
+        sys.exit("live PayPal access requires PREMIUM_LIVE_APPROVED=1 (owner approval)")
+    cid, sec = os.environ.get("PAYPAL_CLIENT_ID", ""), os.environ.get("PAYPAL_CLIENT_SECRET", "")
+    if not (cid and sec):
         sys.exit("PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET must be set")
-    return PayPalClient(cfg)
+    return PayPalClient(CheckoutConfig(True, env, cid, sec, b"", "", "", ""))
 
 
 def revenue(args) -> int:
@@ -65,11 +64,14 @@ def refund(args) -> int:
     if not args.confirm:
         sys.exit("refusing without --confirm (this returns money to the buyer)")
     pp = _client(args.env)
-    order = pp.get_order(args.order_id)
-    cap = order["purchase_units"][0]["payments"]["captures"][0]
-    r = pp._call("POST", f"/v2/payments/captures/{cap['id']}/refund",
-                 body={"note_to_payer": args.reason[:255]}, request_id=f"refund-{cap['id']}")
-    print(json.dumps({"order_id": args.order_id, "capture_id": cap["id"], "http": r.status_code,
+    if args.capture_id:  # the "Transaction ID" on the buyer's and seller's PayPal receipt
+        capture_id, order_id = args.capture_id, None
+    else:
+        order = pp.get_order(args.order_id)
+        capture_id, order_id = order["purchase_units"][0]["payments"]["captures"][0]["id"], args.order_id
+    r = pp._call("POST", f"/v2/payments/captures/{capture_id}/refund",
+                 body={"note_to_payer": args.reason[:255]}, request_id=f"refund-{capture_id}")
+    print(json.dumps({"order_id": order_id, "capture_id": capture_id, "http": r.status_code,
                       "refund_status": (r.json() if r.content else {}).get("status")}))
     return 0 if r.status_code in (200, 201) else 1
 
@@ -80,7 +82,8 @@ def sandbox_e2e(args) -> int:
     from api.main import app
     from api.routes import premium as routes
 
-    env = dict(os.environ, PAYPAL_ENV="sandbox", PREMIUM_CHECKOUT_ENABLED="1",
+    env = dict(os.environ, PAYPAL_ENV="sandbox", PREMIUM_CHECKOUT_ENABLED="1", PREMIUM_SANDBOX_ALLOWED="1",
+               PREMIUM_SUPPORT_EMAIL=os.environ.get("PREMIUM_SUPPORT_EMAIL", "sandbox@example.com"),
                PREMIUM_SIGNING_SECRET=os.environ.get("PREMIUM_SIGNING_SECRET") or hashlib.sha256(os.urandom(32)).hexdigest(),
                PREMIUM_RETURN_URL=os.environ.get("PREMIUM_RETURN_URL", "https://example.com/premium-return"),
                PREMIUM_CANCEL_URL=os.environ.get("PREMIUM_CANCEL_URL", "https://example.com/"))
@@ -103,7 +106,9 @@ def sandbox_e2e(args) -> int:
     receipt["pdf_sha256"] = hashlib.sha256(rep.content).hexdigest() if rep.status_code == 200 else None
     dup = c.post("/api/v1/premium/order", data={"analysis_digest": digest}); receipt["steps"]["duplicate_order"] = dup.status_code
     receipt["order_id"] = od.json()["order_id"]
-    receipt["passed"] = (pv.status_code, od.status_code, cp.status_code, rep.status_code, dup.status_code) == (200, 200, 200, 200, 409)
+    receipt["passed"] = (pv.status_code, od.status_code, cp.status_code, rep.status_code) == (200, 200, 200, 200)
+    # 409 only if the PayPal account blocks duplicate invoice IDs (Account Settings -> Payment preferences).
+    receipt["duplicate_invoice_blocking_verified"] = dup.status_code == 409
     with open(args.out, "w") as fh:
         json.dump(receipt, fh, indent=1)
     print(json.dumps(receipt, indent=1))
@@ -114,7 +119,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("revenue"); a.add_argument("--env", default="sandbox", choices=["sandbox", "live"]); a.add_argument("--days", type=int, default=31); a.set_defaults(f=revenue)
-    b = sub.add_parser("refund"); b.add_argument("order_id"); b.add_argument("--reason", required=True); b.add_argument("--env", default="sandbox", choices=["sandbox", "live"]); b.add_argument("--confirm", action="store_true"); b.set_defaults(f=refund)
+    b = sub.add_parser("refund"); g = b.add_mutually_exclusive_group(required=True); g.add_argument("--order-id"); g.add_argument("--capture-id", help="PayPal Transaction ID from the receipt"); b.add_argument("--reason", required=True); b.add_argument("--env", default="sandbox", choices=["sandbox", "live"]); b.add_argument("--confirm", action="store_true"); b.set_defaults(f=refund)
     s = sub.add_parser("sandbox-e2e"); s.add_argument("--out", default="premium_sandbox_e2e_receipt.json"); s.set_defaults(f=sandbox_e2e)
     args = ap.parse_args()
     return args.f(args)

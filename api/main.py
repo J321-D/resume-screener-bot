@@ -37,7 +37,7 @@ class SensitiveResponseCacheMiddleware(BaseHTTPMiddleware):
             "/api/v1/analyze",
             "/api/v1/report",
             "/api/v2/analyze",
-        }:
+        } or request.url.path.startswith("/api/v1/premium/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 

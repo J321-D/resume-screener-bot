@@ -18,7 +18,12 @@ JD = "Seeking Python, cell culture, bioreactors, DOE, GMP, statistical analysis 
 
 
 def cfg(enabled=True, env="sandbox"):
-    return CheckoutConfig(enabled, env, "cid", "csecret", SECRET.encode(), "https://x/premium-return", "https://x/")
+    return CheckoutConfig(enabled, env, "cid", "csecret", SECRET.encode(), "https://x/premium-return", "https://x/", "help@example.com")
+
+
+FULL_ENV = {"PREMIUM_CHECKOUT_ENABLED": "1", "PREMIUM_SIGNING_SECRET": SECRET, "PAYPAL_CLIENT_ID": "c",
+            "PAYPAL_CLIENT_SECRET": "s", "PREMIUM_RETURN_URL": "https://x/r", "PREMIUM_CANCEL_URL": "https://x/",
+            "PREMIUM_SUPPORT_EMAIL": "help@example.com"}
 
 
 class FakePayPal:
@@ -27,10 +32,19 @@ class FakePayPal:
         self.paid_invoices: set[str] = set()
         self.n = 0
         self.calls: list[str] = []
+        self.minimal_capture = True
+        self.fail_next: str | None = None  # "timeout" | "5xx"
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         self.calls.append(f"{request.method} {path}")
+        if self.fail_next and path.endswith("/capture"):
+            kind, self.fail_next = self.fail_next, None
+            if kind == "timeout":
+                raise httpx.ReadTimeout("simulated", request=request)
+            if kind == "5xx-after-capture":
+                self.handler(request)  # capture actually happens at PayPal...
+                return httpx.Response(503, json={})  # ...but we only see a 503
         assert request.url.host == "api-m.sandbox.paypal.com"
         if path == "/v1/oauth2/token":
             return httpx.Response(200, json={"access_token": "tok"})
@@ -59,6 +73,8 @@ class FakePayPal:
                             "amount": {"currency_code": "USD", "value": "9.00"}}
             o["status"] = "COMPLETED"
             self.paid_invoices.add(o["invoice"])
+            if self.minimal_capture:  # PayPal's default Prefer: return=minimal response
+                return httpx.Response(201, json={"id": oid, "status": "COMPLETED", "links": []})
             return httpx.Response(201, json={"id": oid, "status": "COMPLETED", "purchase_units": [
                 {"reference_id": "default", "payments": {"captures": [o["capture"]]}}]})
         return httpx.Response(200, json={"id": oid, "status": o["status"], "purchase_units": [
@@ -100,11 +116,23 @@ def test_disabled_by_default_everywhere(env):
 
 
 def test_live_requires_explicit_owner_flag():
-    base = {"PREMIUM_CHECKOUT_ENABLED": "1", "PAYPAL_ENV": "live", "PREMIUM_SIGNING_SECRET": SECRET}
-    assert CheckoutConfig.from_env(base).enabled is False
-    assert CheckoutConfig.from_env({**base, "PREMIUM_LIVE_APPROVED": "1"}).enabled is True
+    live = {**FULL_ENV, "PAYPAL_ENV": "live"}
+    assert CheckoutConfig.from_env(live).enabled is False
+    assert CheckoutConfig.from_env({**live, "PREMIUM_LIVE_APPROVED": "1"}).enabled is True
+
+
+def test_sandbox_requires_explicit_non_production_flag():
+    sandbox = {**FULL_ENV, "PAYPAL_ENV": "sandbox"}
+    assert CheckoutConfig.from_env(sandbox).enabled is False
+    assert CheckoutConfig.from_env({**sandbox, "PREMIUM_SANDBOX_ALLOWED": "1"}).enabled is True
+
+
+def test_enabled_config_must_be_complete_and_disabled_config_never_raises():
+    with pytest.raises(RuntimeError, match="PREMIUM_SUPPORT_EMAIL"):
+        CheckoutConfig.from_env({**FULL_ENV, "PAYPAL_ENV": "live", "PREMIUM_LIVE_APPROVED": "1", "PREMIUM_SUPPORT_EMAIL": ""})
     with pytest.raises(RuntimeError):
-        CheckoutConfig.from_env({"PREMIUM_CHECKOUT_ENABLED": "1", "PREMIUM_SIGNING_SECRET": "short"})
+        CheckoutConfig.from_env({**FULL_ENV, "PAYPAL_ENV": "live", "PREMIUM_LIVE_APPROVED": "1", "PREMIUM_SIGNING_SECRET": "short"})
+    assert CheckoutConfig.from_env({"PAYPAL_ENV": "bogus"}).enabled is False
 
 
 def test_full_payment_to_delivery(env):
@@ -205,3 +233,47 @@ def test_no_document_text_reaches_paypal(env):
         cfg(), httpx.Client(transport=httpx.MockTransport(spy)))
     _buy(client, fake)
     assert not any("MATLAB" in s or "bioreactors" in s for s in seen)
+
+
+def test_minimal_capture_response_still_delivers(env):
+    """B1 regression: PayPal's minimal capture response has no custom_id; verification must use GET order."""
+    client, fake, _ = env
+    assert fake.minimal_capture
+    _, oid, cp = _buy(client, fake)
+    assert cp.status_code == 200, cp.text
+    assert fake.calls[-1] == f"GET /v2/checkout/orders/{oid}"
+
+
+def test_capture_timeout_reports_unknown_status_and_recovers(env):
+    client, fake, _ = env
+    pv = client.post("/api/v1/premium/preview", data=DOCS).json()
+    oid = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]}).json()["order_id"]
+    fake.orders[oid]["approved"] = True
+    fake.fail_next = "timeout"
+    first = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+    assert first.status_code == 503 and first.json()["error"]["code"] == "PAYMENT_STATUS_UNKNOWN"
+    assert "not been charged" not in first.json()["error"]["message"]
+    again = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+    assert again.status_code == 200
+
+
+def test_capture_5xx_after_paypal_captured_still_delivers(env):
+    client, fake, _ = env
+    pv = client.post("/api/v1/premium/preview", data=DOCS).json()
+    oid = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]}).json()["order_id"]
+    fake.orders[oid]["approved"] = True
+    fake.fail_next = "5xx-after-capture"
+    cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+    assert cp.status_code == 200, cp.text  # authoritative GET shows COMPLETED, so the buyer is served
+
+
+def test_premium_requires_exactly_one_resume(env):
+    client, _, _ = env
+    files = [("resumes", ("a.txt", b"Python resume one", "text/plain")), ("resumes", ("b.txt", b"MATLAB resume two", "text/plain"))]
+    r = client.post("/api/v1/premium/preview", data={"job_description_text": JD, "analysis_mode": "Skills-focused analysis"}, files=files)
+    assert r.status_code == 400 and r.json()["error"]["code"] == "ONE_RESUME_ONLY"
+
+
+def test_premium_responses_are_no_store(env):
+    client, _, _ = env
+    assert client.post("/api/v1/premium/preview", data=DOCS).headers["cache-control"] == "no-store"

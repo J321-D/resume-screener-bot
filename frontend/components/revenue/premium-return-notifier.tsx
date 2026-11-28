@@ -21,7 +21,8 @@ export function PremiumReturnNotifier() {
   return (
     <p>
       Recovery code: <strong><code>{code}</code></strong>. If you closed the original tab, run the free analysis again
-      with the same files, then choose &ldquo;Already paid?&rdquo; and enter this code. Your payment is not charged twice.
+      with the same files and analysis mode, then choose &ldquo;Already paid?&rdquo; and enter this code. Using the code
+      never charges you again.
     </p>
   );
 }
