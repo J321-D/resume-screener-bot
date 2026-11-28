@@ -101,3 +101,56 @@ export async function createReport(inputs: AnalysisInputs, signal?: AbortSignal)
   }
   return response.blob();
 }
+
+
+export interface PremiumPreview {
+  analysis_digest: string;
+  price_usd: string;
+  priority_items_total: number;
+  priority_items_preview: string[];
+  strength_items_total: number;
+  sandbox: boolean;
+}
+
+async function premiumJson<T>(path: string, body: FormData, signal?: AbortSignal): Promise<T> {
+  const response = await request(path, { method: "POST", body }, signal);
+  if (!response.ok) {
+    try {
+      const payload = await response.json() as { error?: { code?: string; message?: string } };
+      throw { code: payload.error?.code ?? "premium_error", message: payload.error?.message ?? "Checkout failed." } satisfies PublicError;
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) throw error;
+      throw { code: "premium_error", message: "Checkout failed. You have not been charged." } satisfies PublicError;
+    }
+  }
+  return await response.json() as T;
+}
+
+export function premiumPreview(inputs: AnalysisInputs, signal?: AbortSignal) {
+  return premiumJson<PremiumPreview>("/api/v1/premium/preview", buildAnalysisForm(inputs), signal);
+}
+
+export function premiumCreateOrder(digest: string) {
+  const form = new FormData();
+  form.set("analysis_digest", digest);
+  return premiumJson<{ order_id: string; approve_url: string }>("/api/v1/premium/order", form);
+}
+
+export function premiumCapture(orderId: string, digest: string) {
+  const form = new FormData();
+  form.set("order_id", orderId);
+  form.set("analysis_digest", digest);
+  return premiumJson<{ delivery_token: string }>("/api/v1/premium/capture", form);
+}
+
+export async function premiumReport(inputs: AnalysisInputs, deliveryToken: string): Promise<Blob> {
+  const form = buildAnalysisForm(inputs);
+  form.set("delivery_token", deliveryToken);
+  const response = await request("/api/v1/premium/report", { method: "POST", body: form });
+  if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/pdf")) {
+    let message = "The premium report could not be generated. Your payment is safe; try again or contact support.";
+    try { message = ((await response.json()) as { error?: { message?: string } }).error?.message ?? message; } catch { /* keep default */ }
+    throw { code: "premium_report_failed", message } satisfies PublicError;
+  }
+  return response.blob();
+}

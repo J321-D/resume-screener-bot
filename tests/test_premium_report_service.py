@@ -97,12 +97,19 @@ def test_premium_plan_does_not_invent_missing_resume_evidence():
     assert "represented in résumé" not in joined.lower()
 
 
-def test_premium_fulfillment_stays_internal_until_checkout_gate_is_connected():
-    schema=TestClient(app).get("/openapi.json").json()
-    paths=set(schema["paths"])
-
+def test_premium_fulfillment_is_unreachable_unless_checkout_is_enabled(monkeypatch):
+    # The checkout gate is now connected (api/routes/premium.py), but every premium
+    # endpoint must answer 404 unless PREMIUM_CHECKOUT_ENABLED=1 is set explicitly.
+    monkeypatch.delenv("PREMIUM_CHECKOUT_ENABLED", raising=False)
+    client=TestClient(app)
+    paths=set(client.get("/openapi.json").json()["paths"])
     assert "/api/v1/report" in paths
-    assert all("premium" not in path.lower() for path in paths)
+    premium=sorted(p for p in paths if "premium" in p.lower())
+    assert premium == ["/api/v1/premium/capture", "/api/v1/premium/order",
+                       "/api/v1/premium/preview", "/api/v1/premium/report"]
+    for path in premium:
+        assert client.post(path, data={"analysis_digest":"0"*32,"order_id":"ORDER0001",
+                                        "delivery_token":"x"}).status_code == 404
 
 
 def test_premium_report_uses_no_storage_or_external_provider_contract():

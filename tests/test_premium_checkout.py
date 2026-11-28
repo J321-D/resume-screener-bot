@@ -1,0 +1,207 @@
+"""End-to-end tests of the automated $9 premium flow against a fake PayPal (no network)."""
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from api.main import app
+from api.routes import premium as premium_routes
+from api.services.premium_checkout import (CheckoutConfig, CheckoutError, PayPalClient, issue_delivery_token,
+                                           read_delivery_token, verify_paid_order)
+
+SECRET = "s" * 40
+RESUME = "Python MATLAB cell culture bioreactors data analysis statistical analysis aseptic technique"
+JD = "Seeking Python, cell culture, bioreactors, DOE, GMP, statistical analysis and aseptic technique."
+
+
+def cfg(enabled=True, env="sandbox"):
+    return CheckoutConfig(enabled, env, "cid", "csecret", SECRET.encode(), "https://x/premium-return", "https://x/")
+
+
+class FakePayPal:
+    def __init__(self):
+        self.orders: dict[str, dict] = {}
+        self.paid_invoices: set[str] = set()
+        self.n = 0
+        self.calls: list[str] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.calls.append(f"{request.method} {path}")
+        assert request.url.host == "api-m.sandbox.paypal.com"
+        if path == "/v1/oauth2/token":
+            return httpx.Response(200, json={"access_token": "tok"})
+        assert request.headers["Authorization"] == "Bearer tok"
+        if path == "/v2/checkout/orders" and request.method == "POST":
+            body = json.loads(request.content)
+            pu = body["purchase_units"][0]
+            assert pu["amount"] == {"currency_code": "USD", "value": "9.00"}
+            if pu["invoice_id"] in self.paid_invoices:
+                return httpx.Response(422, json={"details": [{"issue": "DUPLICATE_INVOICE_ID"}]})
+            self.n += 1
+            oid = f"ORDER{self.n:06d}"
+            self.orders[oid] = {"id": oid, "status": "PAYER_ACTION_REQUIRED", "invoice": pu["invoice_id"],
+                                "custom_id": pu["custom_id"], "approved": False, "capture": None}
+            return httpx.Response(201, json={"id": oid, "links": [{"rel": "payer-action", "href": f"https://www.sandbox.paypal.com/checkoutnow?token={oid}"}]})
+        oid = path.split("/")[4]
+        o = self.orders.get(oid)
+        if o is None:
+            return httpx.Response(404, json={})
+        if path.endswith("/capture"):
+            if not o["approved"]:
+                return httpx.Response(422, json={"details": [{"issue": "ORDER_NOT_APPROVED"}]})
+            if o["capture"] is not None:
+                return httpx.Response(422, json={"details": [{"issue": "ORDER_ALREADY_CAPTURED"}]})
+            o["capture"] = {"id": f"CAP{oid}", "status": "COMPLETED", "custom_id": o["custom_id"],
+                            "amount": {"currency_code": "USD", "value": "9.00"}}
+            o["status"] = "COMPLETED"
+            self.paid_invoices.add(o["invoice"])
+            return httpx.Response(201, json={"id": oid, "status": "COMPLETED", "purchase_units": [
+                {"reference_id": "default", "payments": {"captures": [o["capture"]]}}]})
+        return httpx.Response(200, json={"id": oid, "status": o["status"], "purchase_units": [
+            {"custom_id": o["custom_id"], "payments": {"captures": [o["capture"]] if o["capture"] else []}}]})
+
+
+@pytest.fixture
+def env():
+    fake = FakePayPal()
+    state = {"cfg": cfg()}
+    app.dependency_overrides[premium_routes.get_config] = lambda: state["cfg"]
+    app.dependency_overrides[premium_routes.get_paypal] = lambda: PayPalClient(
+        state["cfg"], httpx.Client(transport=httpx.MockTransport(fake.handler)))
+    yield TestClient(app), fake, state
+    app.dependency_overrides.clear()
+
+
+DOCS = {"resume_text": RESUME, "job_description_text": JD, "analysis_mode": "Skills-focused analysis"}
+
+
+def _buy(client, fake):
+    pv = client.post("/api/v1/premium/preview", data=DOCS)
+    assert pv.status_code == 200, pv.text
+    digest = pv.json()["analysis_digest"]
+    od = client.post("/api/v1/premium/order", data={"analysis_digest": digest})
+    assert od.status_code == 200, od.text
+    oid = od.json()["order_id"]
+    fake.orders[oid]["approved"] = True  # buyer approves on paypal.com
+    cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": digest})
+    return pv.json(), oid, cp
+
+
+def test_disabled_by_default_everywhere(env):
+    client, _, state = env
+    state["cfg"] = cfg(enabled=False)
+    for path in ("preview", "order", "capture", "report"):
+        assert client.post(f"/api/v1/premium/{path}", data={**DOCS, "analysis_digest": "0" * 32,
+                                                              "order_id": "ORDER000001", "delivery_token": "x"}).status_code == 404
+
+
+def test_live_requires_explicit_owner_flag():
+    base = {"PREMIUM_CHECKOUT_ENABLED": "1", "PAYPAL_ENV": "live", "PREMIUM_SIGNING_SECRET": SECRET}
+    assert CheckoutConfig.from_env(base).enabled is False
+    assert CheckoutConfig.from_env({**base, "PREMIUM_LIVE_APPROVED": "1"}).enabled is True
+    with pytest.raises(RuntimeError):
+        CheckoutConfig.from_env({"PREMIUM_CHECKOUT_ENABLED": "1", "PREMIUM_SIGNING_SECRET": "short"})
+
+
+def test_full_payment_to_delivery(env):
+    client, fake, _ = env
+    preview, oid, cp = _buy(client, fake)
+    assert preview["price_usd"] == "9.00" and len(preview["priority_items_preview"]) <= 2
+    assert "Python" not in json.dumps(preview["analysis_digest"])
+    assert cp.status_code == 200, cp.text
+    token = cp.json()["delivery_token"]
+    rep = client.post("/api/v1/premium/report", data={**DOCS, "delivery_token": token})
+    assert rep.status_code == 200 and rep.content[:4] == b"%PDF"
+    assert rep.headers["cache-control"] == "no-store"
+    again = client.post("/api/v1/premium/report", data={**DOCS, "delivery_token": token})
+    assert again.status_code == 200  # idempotent re-download, no second charge
+
+
+def test_unapproved_order_is_not_charged_or_delivered(env):
+    client, fake, _ = env
+    pv = client.post("/api/v1/premium/preview", data=DOCS).json()
+    oid = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]}).json()["order_id"]
+    cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+    assert cp.status_code == 402 and fake.orders[oid]["capture"] is None
+
+
+def test_capture_retry_is_idempotent(env):
+    client, fake, _ = env
+    pv, oid, cp = _buy(client, fake)
+    retry = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+    assert retry.status_code == 200 and sum(1 for o in fake.orders.values() if o["capture"]) == 1
+
+
+def test_duplicate_purchase_of_same_documents_is_refused(env):
+    client, fake, _ = env
+    pv, _, cp = _buy(client, fake)
+    assert cp.status_code == 200
+    second = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]})
+    assert second.status_code == 409 and second.json()["error"]["code"] == "ALREADY_PURCHASED"
+
+
+def test_payment_cannot_unlock_different_documents(env):
+    client, fake, _ = env
+    _, _, cp = _buy(client, fake)
+    token = cp.json()["delivery_token"]
+    other = {**DOCS, "resume_text": RESUME + " GMP"}
+    rep = client.post("/api/v1/premium/report", data={**other, "delivery_token": token})
+    assert rep.status_code == 403 and rep.json()["error"]["code"] == "WRONG_ANALYSIS"
+
+
+def test_capture_bound_to_digest(env):
+    client, fake, _ = env
+    pv = client.post("/api/v1/premium/preview", data=DOCS).json()
+    oid = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]}).json()["order_id"]
+    fake.orders[oid]["approved"] = True
+    cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": "f" * 32})
+    assert cp.status_code == 403
+
+
+def test_refunded_payment_stops_delivery(env):
+    client, fake, _ = env
+    _, oid, cp = _buy(client, fake)
+    fake.orders[oid]["capture"]["status"] = "REFUNDED"
+    rep = client.post("/api/v1/premium/report", data={**DOCS, "delivery_token": cp.json()["delivery_token"]})
+    assert rep.status_code == 402 and rep.json()["error"]["code"] == "PAYMENT_REVERSED"
+
+
+def test_forged_and_expired_tokens():
+    c = cfg()
+    tok = issue_delivery_token(c, "ORDER000001", "a" * 32, now=1000)
+    with pytest.raises(CheckoutError) as e:
+        read_delivery_token(c, tok[:-2] + "AA", now=1000)
+    assert e.value.code == "INVALID_TOKEN"
+    with pytest.raises(CheckoutError) as e:
+        read_delivery_token(c, tok, now=1000 + 8 * 24 * 3600)
+    assert e.value.code == "TOKEN_EXPIRED"
+    assert read_delivery_token(c, tok, now=1001)["o"] == "ORDER000001"
+
+
+@pytest.mark.parametrize("amount,status,code", [("8.99", "COMPLETED", "WRONG_AMOUNT"), ("9.00", "PENDING", "NOT_PAID"),
+                                                ("9.00", "PARTIALLY_REFUNDED", "PAYMENT_REVERSED")])
+def test_verify_paid_order_rejects(amount, status, code):
+    order = {"status": "COMPLETED", "purchase_units": [{"custom_id": "d" * 32, "payments": {"captures": [
+        {"id": "C1", "status": status, "amount": {"currency_code": "USD", "value": amount}}]}}]}
+    with pytest.raises(CheckoutError) as e:
+        verify_paid_order(order, "d" * 32)
+    assert e.value.code == code
+
+
+def test_no_document_text_reaches_paypal(env):
+    client, fake, _ = env
+    seen = []
+    orig = fake.handler
+
+    def spy(req):
+        seen.append(req.content.decode(errors="ignore"))
+        return orig(req)
+    fake.handler = spy
+    app.dependency_overrides[premium_routes.get_paypal] = lambda: PayPalClient(
+        cfg(), httpx.Client(transport=httpx.MockTransport(spy)))
+    _buy(client, fake)
+    assert not any("MATLAB" in s or "bioreactors" in s for s in seen)
