@@ -45,6 +45,7 @@ export function PremiumCheckoutCta({ stale }: PremiumCheckoutCtaProps) {
         <p>
           The code is random and does not contain your résumé, job description, email, or name.
           Shipping is not requested. A click or PayPal return page is not proof of payment.
+          {" "}<a href="/premium-terms">Price, delivery, refund and privacy terms</a>.
         </p>
       </div>
       <a
