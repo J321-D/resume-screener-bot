@@ -1,5 +1,8 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { notFound } from "next/navigation";
+
+import { premiumPaidCheckoutEnabled } from "@/lib/revenue-experiment";
 import { Footer } from "@/components/shell/footer";
 import { Navigation } from "@/components/shell/navigation";
 
@@ -7,9 +10,12 @@ export const metadata: Metadata = {
   title: "Premium Review Terms · Resume Keyword Screener",
   description: "Price, delivery, refund, revision and privacy terms for the optional $9 Premium Tailored Resume Review.",
   alternates: { canonical: "/premium-terms" },
+  robots: { index: false, follow: false },
 };
 
 export default function PremiumTermsPage() {
+  // DRAFT terms: hidden until fulfillment (G2) and payment matching (G4) actually exist.
+  if (!premiumPaidCheckoutEnabled()) notFound();
   return (
     <>
       <Navigation />
