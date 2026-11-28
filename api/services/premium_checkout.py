@@ -138,7 +138,7 @@ def verify_paid_order(order: dict, digest: str) -> str:
     if cap.get("status") in REFUSED_CAPTURE_STATES:
         raise CheckoutError(402, "PAYMENT_REVERSED", "This payment was refunded or reversed.")
     if cap.get("status") != "COMPLETED":
-        raise CheckoutError(402, "NOT_PAID", "Payment is still pending at PayPal. Try again shortly.")
+        raise CheckoutError(402, "NOT_PAID", "Payment is still pending at PayPal. Do not pay again; try again in a few minutes.")
     amount = cap.get("amount") or {}
     if amount.get("currency_code") != CURRENCY or Decimal(str(amount.get("value", "0"))) != PRICE:
         raise CheckoutError(402, "WRONG_AMOUNT", "Payment amount does not match the price.")
@@ -156,6 +156,16 @@ STATUS_UNKNOWN = ("PayPal did not answer in time, so the payment status is unkno
                   "use \"I approved it, get my report\" or \"Already paid?\" with your recovery code in a minute.")
 
 
+PRE_CHARGE_DECLINES = {"INSTRUMENT_DECLINED", "PAYER_CANNOT_PAY", "TRANSACTION_REFUSED", "PAYER_ACTION_REQUIRED",
+                       "ORDER_NOT_APPROVED", "COMPLIANCE_VIOLATION"}
+
+
+def _has_completed_capture(order: dict) -> bool:
+    units = order.get("purchase_units") or []
+    caps = ((units[0].get("payments") or {}).get("captures") or []) if units else []
+    return any(c.get("status") == "COMPLETED" for c in caps)
+
+
 class PayPalClient:
     """Minimal PayPal REST client (OAuth client-credentials, Orders v2). Injected transport for tests."""
 
@@ -170,7 +180,8 @@ class PayPalClient:
         r = self._send("POST", "/v1/oauth2/token", data={"grant_type": "client_credentials"},
                        auth=(self.cfg.client_id, self.cfg.client_secret))
         if r.status_code != 200:
-            raise CheckoutError(503, "PAYMENTS_UNAVAILABLE", "Payments are temporarily unavailable. You have not been charged.")
+            # Used on every path (including after payment), so never claim "not charged" here.
+            raise CheckoutError(503, "PAYMENT_STATUS_UNKNOWN", STATUS_UNKNOWN)
         body = r.json()
         self._access = (body["access_token"], time.time() + float(body.get("expires_in", 300)))
         return self._access[0]
@@ -229,9 +240,13 @@ class PayPalClient:
             issue = _issue(r)
             if issue == "DUPLICATE_INVOICE_ID":
                 raise CheckoutError(409, "ALREADY_PURCHASED", "These documents were already purchased. Use \"Already paid?\" with your earlier recovery code; this second order was not charged.")
+            # Never infer "not charged" from a capture error: read the authoritative order first.
+            order = self.get_order(order_id)
+            if _has_completed_capture(order):
+                return order
             if issue in ("ORDER_NOT_APPROVED", "PAYER_ACTION_REQUIRED"):
-                raise CheckoutError(402, "NOT_APPROVED", "PayPal has not received your approval yet. Finish in the PayPal tab, then try again. You have not been charged.")
-            if issue not in ("ORDER_ALREADY_CAPTURED",) and r.status_code < 500:
-                raise CheckoutError(402, "CAPTURE_FAILED", "PayPal declined the payment. You have not been charged.")
-            # 5xx or already captured: fall through and read the authoritative state.
+                raise CheckoutError(402, "NOT_APPROVED", "PayPal has not received your approval yet. Finish in the PayPal tab, then try again. No completed payment was found.")
+            if r.status_code < 500 and issue in PRE_CHARGE_DECLINES:
+                raise CheckoutError(402, "CAPTURE_FAILED", "PayPal declined the payment. No completed payment was found, so you have not been charged.")
+            return order  # verify_paid_order reports the exact state (pending/not paid) without guessing
         return self.get_order(order_id)

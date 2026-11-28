@@ -37,6 +37,7 @@ class FakePayPal:
         self.calls: list[str] = []
         self.minimal_capture = True
         self.fail_next: str | None = None  # "timeout" | "5xx"
+        self.oauth_down = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -45,12 +46,17 @@ class FakePayPal:
             kind, self.fail_next = self.fail_next, None
             if kind == "timeout":
                 raise httpx.ReadTimeout("simulated", request=request)
+            if kind in ("409-after-capture", "401-after-capture"):
+                self.handler(request)  # PayPal captured...
+                return httpx.Response(int(kind[:3]), json={"details": [{"issue": "UNPROCESSABLE"}]})
             if kind == "5xx-after-capture":
                 self.handler(request)  # capture actually happens at PayPal...
                 return httpx.Response(503, json={})  # ...but we only see a 503
         assert request.url.host == "api-m.sandbox.paypal.com"
         if path == "/v1/oauth2/token":
-            return httpx.Response(200, json={"access_token": "tok"})
+            if self.oauth_down:
+                return httpx.Response(503, json={})
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 0})
         assert request.headers["Authorization"] == "Bearer tok"
         if path == "/v2/checkout/orders" and request.method == "POST":
             body = json.loads(request.content)
@@ -105,8 +111,10 @@ def make_env():
     app.dependency_overrides[premium_routes.get_config] = lambda: state["cfg"]
     app.dependency_overrides[premium_routes.get_paypal] = lambda: PayPalClient(
         state["cfg"], httpx.Client(transport=httpx.MockTransport(fake.handler)))
-    yield TestClient(app), fake, state
-    app.dependency_overrides.clear()
+    try:
+        yield TestClient(app), fake, state
+    finally:
+        app.dependency_overrides.clear()
 
 
 DOCS = {"resume_text": RESUME, "job_description_text": JD, "analysis_mode": "Skills-focused analysis"}
@@ -298,6 +306,28 @@ def test_premium_requires_exactly_one_resume(env):
 def test_premium_responses_are_no_store(env):
     client, _, _ = env
     assert client.post("/api/v1/premium/preview", data=DOCS).headers["cache-control"] == "no-store"
+
+
+def test_capture_error_after_paypal_charged_still_delivers_and_never_says_not_charged(env):
+    """R1 regression: a 4xx on capture after PayPal actually charged must read the order, not claim 'not charged'."""
+    client, fake, _ = env
+    for kind in ("409-after-capture", "401-after-capture"):
+        fake.paid_invoices.clear()
+        pv = client.post("/api/v1/premium/preview", data={**DOCS, "resume_text": RESUME + kind}).json()
+        oid = client.post("/api/v1/premium/order", data={"analysis_digest": pv["analysis_digest"]}).json()["order_id"]
+        fake.orders[oid]["approved"] = True
+        fake.fail_next = kind
+        cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": pv["analysis_digest"]})
+        assert cp.status_code == 200, (kind, cp.text)
+
+
+def test_oauth_outage_after_payment_never_says_not_charged(env):
+    client, fake, _ = env
+    _, oid, cp = _buy(client, fake)
+    fake.oauth_down = True
+    rep = client.post("/api/v1/premium/report", data={**DOCS, "delivery_token": cp.json()["delivery_token"]})
+    assert rep.status_code == 503 and rep.json()["error"]["code"] == "PAYMENT_STATUS_UNKNOWN"
+    assert "not been charged" not in rep.json()["error"]["message"]
 
 
 class PremiumCheckoutTests(unittest.TestCase):

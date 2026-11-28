@@ -35,7 +35,7 @@ export default function PremiumTermsPage() {
         <p>After you approve the payment in PayPal, return to the tab where you ran the analysis. The server confirms
           the payment with PayPal and the PDF downloads in that tab, usually within a minute. You can download it again
           from the same tab. If that tab was closed, run the free analysis again with the same files and analysis mode and
-          enter the recovery code shown on the PayPal return page. A recovery code keeps working for a paid order.</p>
+          enter the recovery code shown on the PayPal return page. If a recovery code stops working, email the support address with your PayPal transaction ID.</p>
         <h2>Refunds</h2>
         <ul>
           <li>If the report cannot be generated after a confirmed payment, email the support address shown at checkout
