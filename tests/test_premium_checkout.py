@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 
 import httpx
-import pytest
+import contextlib
+import inspect
+import re as _re
+import unittest
 from fastapi.testclient import TestClient
 
 from api.main import app
@@ -81,8 +84,22 @@ class FakePayPal:
             {"custom_id": o["custom_id"], "payments": {"captures": [o["capture"]] if o["capture"] else []}}]})
 
 
-@pytest.fixture
-def env():
+@contextlib.contextmanager
+def _raises(exc, match=None):
+    """stdlib stand-in for pytest.raises: yields a holder whose .value is the exception."""
+    holder = type("Raised", (), {"value": None})()
+    try:
+        yield holder
+    except exc as e:  # noqa: PERF203
+        if match and not _re.search(match, str(e)):
+            raise AssertionError(f"{e!r} does not match {match!r}")
+        holder.value = e
+        return
+    raise AssertionError(f"{exc.__name__} not raised")
+
+
+@contextlib.contextmanager
+def make_env():
     fake = FakePayPal()
     state = {"cfg": cfg()}
     app.dependency_overrides[premium_routes.get_config] = lambda: state["cfg"]
@@ -128,9 +145,9 @@ def test_sandbox_requires_explicit_non_production_flag():
 
 
 def test_enabled_config_must_be_complete_and_disabled_config_never_raises():
-    with pytest.raises(RuntimeError, match="PREMIUM_SUPPORT_EMAIL"):
+    with _raises(RuntimeError, match="PREMIUM_SUPPORT_EMAIL"):
         CheckoutConfig.from_env({**FULL_ENV, "PAYPAL_ENV": "live", "PREMIUM_LIVE_APPROVED": "1", "PREMIUM_SUPPORT_EMAIL": ""})
-    with pytest.raises(RuntimeError):
+    with _raises(RuntimeError):
         CheckoutConfig.from_env({**FULL_ENV, "PAYPAL_ENV": "live", "PREMIUM_LIVE_APPROVED": "1", "PREMIUM_SIGNING_SECRET": "short"})
     assert CheckoutConfig.from_env({"PAYPAL_ENV": "bogus"}).enabled is False
 
@@ -201,21 +218,25 @@ def test_refunded_payment_stops_delivery(env):
 def test_forged_and_expired_tokens():
     c = cfg()
     tok = issue_delivery_token(c, "ORDER000001", "a" * 32, now=1000)
-    with pytest.raises(CheckoutError) as e:
+    with _raises(CheckoutError) as e:
         read_delivery_token(c, tok[:-2] + "AA", now=1000)
     assert e.value.code == "INVALID_TOKEN"
-    with pytest.raises(CheckoutError) as e:
+    with _raises(CheckoutError) as e:
         read_delivery_token(c, tok, now=1000 + 8 * 24 * 3600)
     assert e.value.code == "TOKEN_EXPIRED"
     assert read_delivery_token(c, tok, now=1001)["o"] == "ORDER000001"
 
 
-@pytest.mark.parametrize("amount,status,code", [("8.99", "COMPLETED", "WRONG_AMOUNT"), ("9.00", "PENDING", "NOT_PAID"),
-                                                ("9.00", "PARTIALLY_REFUNDED", "PAYMENT_REVERSED")])
-def test_verify_paid_order_rejects(amount, status, code):
+def test_verify_paid_order_rejects():
+    for amount, status, code in [("8.99", "COMPLETED", "WRONG_AMOUNT"), ("9.00", "PENDING", "NOT_PAID"),
+                                 ("9.00", "PARTIALLY_REFUNDED", "PAYMENT_REVERSED")]:
+        _verify_rejects(amount, status, code)
+
+
+def _verify_rejects(amount, status, code):
     order = {"status": "COMPLETED", "purchase_units": [{"custom_id": "d" * 32, "payments": {"captures": [
         {"id": "C1", "status": status, "amount": {"currency_code": "USD", "value": amount}}]}}]}
-    with pytest.raises(CheckoutError) as e:
+    with _raises(CheckoutError) as e:
         verify_paid_order(order, "d" * 32)
     assert e.value.code == code
 
@@ -277,3 +298,24 @@ def test_premium_requires_exactly_one_resume(env):
 def test_premium_responses_are_no_store(env):
     client, _, _ = env
     assert client.post("/api/v1/premium/preview", data=DOCS).headers["cache-control"] == "no-store"
+
+
+class PremiumCheckoutTests(unittest.TestCase):
+    """Runs every test_* function above under `python -m unittest` (CI does not install pytest)."""
+
+
+def _bind(fn):
+    def method(self):
+        if "env" in inspect.signature(fn).parameters:
+            with make_env() as env:
+                fn(env)
+        else:
+            fn()
+    method.__name__ = fn.__name__
+    return method
+
+
+for _name, _fn in list(globals().items()):
+    if _name.startswith("test_") and callable(_fn):
+        setattr(PremiumCheckoutTests, _name, _bind(_fn))
+        del globals()[_name]  # avoid double collection under pytest
