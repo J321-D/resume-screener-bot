@@ -24,8 +24,9 @@ export default function PremiumTermsPage() {
         <h1>Terms for the optional $9 review.</h1>
         <p>The free screener stays free. These terms apply only if you buy the one-time review.</p>
         <h2>What you get</h2>
-        <p>A PDF for one résumé, one job description and one analysis mode: prioritized review items, evidence-backed strengths and the
-          deterministic keyword-coverage result. It measures keyword overlap. It does not predict interviews, hiring
+        <p>A PDF for one résumé, one job description and one analysis mode: an ordered improvement plan, application-readiness
+          checks, prioritized review items, fill-in-the-blank bullet templates, evidence-backed strengths and the
+          deterministic keyword-coverage result (<Link href="/premium-sample">see a sample</Link>). It measures keyword overlap. It does not predict interviews, hiring
           decisions or applicant-tracking-system outcomes, and it does not rewrite your résumé.</p>
         <h2>Price and payment</h2>
         <p>$9.00 USD, one time, no subscription, processed by PayPal. Each payment is tied to the exact résumé, job
