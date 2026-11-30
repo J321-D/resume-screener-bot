@@ -88,7 +88,8 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
   }
 
   async function complete(id: string | null = orderId, recovering = false) {
-    if (!id || inFlight.current || (!preview && !recovering)) return;
+    // With a delivery token in hand (e.g. after a no-preview recovery) a re-download needs no preview.
+    if (!id || inFlight.current || (!preview && !recovering && !token.current)) return;
     const before = stage;
     inFlight.current = true;
     setError(null);

@@ -92,6 +92,17 @@ describe("automated premium checkout", () => {
     await waitFor(() => expect(api.premiumReport).toHaveBeenCalledWith(inputs, "fresh"));
   });
 
+  it("after a no-preview recovery, downloading again works without a preview", async () => {
+    api.premiumPreview.mockRejectedValue({ code: "NOT_USEFUL_FOR_THIS_JOB", message: "Nothing to review." });
+    render(<PremiumAutomatedCheckout inputs={inputs} stale={false} />);
+    fireEvent.click(await screen.findByText("Already paid?"));
+    fireEvent.change(screen.getByLabelText(/Recovery code/), { target: { value: "ORDER000012" } });
+    fireEvent.click(screen.getByRole("button", { name: "Get my report" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Download the report again" }));
+    await waitFor(() => expect(api.premiumReport).toHaveBeenCalledTimes(2));
+    expect(api.premiumRecover).toHaveBeenCalledTimes(1);  // the existing token is reused, no second capture
+  });
+
   it("a network preview failure still offers a retry", async () => {
     api.premiumPreview.mockRejectedValue({ code: "network_error", message: "x" });
     render(<PremiumAutomatedCheckout inputs={inputs} stale={false} />);

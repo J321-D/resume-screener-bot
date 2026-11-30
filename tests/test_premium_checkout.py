@@ -106,6 +106,8 @@ def _raises(exc, match=None):
 
 @contextlib.contextmanager
 def make_env():
+    for limiter in premium_routes.LIMITERS:  # process-wide state; CI runs unittest, so reset here, not in a fixture
+        limiter.reset()
     fake = FakePayPal()
     state = {"cfg": cfg()}
     app.dependency_overrides[premium_routes.get_config] = lambda: state["cfg"]
@@ -351,6 +353,25 @@ def test_order_creation_is_rate_limited_per_ip(env):
     assert codes[0] == 200 and codes[-1] == 429  # the 11th order in 10 minutes is refused
     r = client.post("/api/v1/premium/order", data={"analysis_digest": digest})
     assert r.json()["error"]["code"] == "RATE_LIMITED" and r.headers["retry-after"] == "600"
+
+
+def test_rate_limiter_forgets_idle_clients():
+    from api.routes.premium import _RateLimiter
+    lim = _RateLimiter(5, 60)
+    for i in range(1000):
+        lim.check(f"10.0.{i // 256}.{i % 256}", now=1.0)
+    lim.check("x", now=100.0)  # a later window sweeps every key whose last hit is older than the window
+    assert len(lim._hits) == 1
+
+
+def test_client_key_uses_the_trusted_hop_never_the_forgeable_left_entry():
+    from types import SimpleNamespace
+    from api.routes.premium import client_key
+    req = lambda xff, peer="10.9.9.9": SimpleNamespace(client=SimpleNamespace(host=peer), headers={"x-forwarded-for": xff})
+    assert client_key(req("1.1.1.1, 203.0.113.7"), trusted_hops=0) == "10.9.9.9"  # no proxy: socket peer
+    assert client_key(req("1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # entry our proxy appended
+    assert client_key(req("6.6.6.6, 1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # forged prefix ignored
+    assert client_key(req(""), trusted_hops=1) == "10.9.9.9"  # header missing: fall back to the peer
 
 
 def test_rate_limiter_window_slides():

@@ -1,6 +1,7 @@
 """Premium $9 review endpoints. All return 404 unless PREMIUM_CHECKOUT_ENABLED=1."""
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -39,15 +40,26 @@ def get_paypal(cfg: CheckoutConfig = Depends(get_config)) -> PayPalClient:
 
 
 class _RateLimiter:
-    """In-process sliding-window limit per client IP. One API instance today; behind a load balancer each instance
+    """In-process sliding-window limit per client key. One API instance today; behind a load balancer each instance
     limits separately, which only makes the limit looser, never tighter."""
 
     def __init__(self, limit: int, window_s: float):
-        self.limit, self.window_s, self._hits, self._lock = limit, window_s, {}, threading.Lock()
+        self.limit, self.window_s = limit, window_s
+        self._hits: dict[str, deque] = {}
+        self._lock = threading.Lock()
+        self._last_sweep = 0.0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+            self._last_sweep = 0.0
 
     def check(self, key: str, now: float | None = None) -> None:
         now = time.monotonic() if now is None else now
         with self._lock:
+            if now - self._last_sweep >= self.window_s:  # at most once per window: drop keys with no recent hit
+                self._hits = {k: q for k, q in self._hits.items() if q and now - q[-1] < self.window_s}
+                self._last_sweep = now
             q = self._hits.setdefault(key, deque())
             while q and now - q[0] >= self.window_s:
                 q.popleft()
@@ -55,17 +67,27 @@ class _RateLimiter:
                 raise CheckoutError(429, "RATE_LIMITED", "Too many payment requests. Wait a few minutes and try again; "
                                     "if you already paid, nothing is lost.")
             q.append(now)
-            if len(self._hits) > 10_000:  # bound memory: drop idle keys
-                for k in [k for k, v in self._hits.items() if not v]:
-                    del self._hits[k]
 
 
-ORDER_LIMIT = _RateLimiter(10, 600)    # new PayPal orders per IP per 10 minutes
-CAPTURE_LIMIT = _RateLimiter(30, 600)  # capture/recover attempts per IP per 10 minutes (each makes up to 3 PayPal calls)
+ORDER_LIMIT = _RateLimiter(10, 600)    # new PayPal orders per client per 10 minutes
+CAPTURE_LIMIT = _RateLimiter(30, 600)  # capture/recover attempts per client per 10 minutes (each makes up to 3 PayPal calls)
+REPORT_LIMIT = _RateLimiter(60, 600)   # report downloads per client per 10 minutes (each re-checks the order with PayPal)
+LIMITERS = (ORDER_LIMIT, CAPTURE_LIMIT, REPORT_LIMIT)
 
 
-def _ip(request: Request) -> str:
-    return request.client.host if request.client else "unknown"
+def client_key(request: Request, trusted_hops: int | None = None) -> str:
+    """The buyer's IP for rate limiting.
+
+    With no proxy (PREMIUM_TRUSTED_PROXY_HOPS=0, the default) it is the socket peer. Behind N trusted proxies that each
+    append to X-Forwarded-For, it is the entry N places from the RIGHT: entries further left are client-supplied and
+    can be forged, so they are never used. If the header is shorter than N, the peer address is used.
+    """
+    hops = int(os.environ.get("PREMIUM_TRUSTED_PROXY_HOPS", "0")) if trusted_hops is None else trusted_hops
+    peer = request.client.host if request.client else "unknown"
+    if hops <= 0:
+        return peer
+    chain = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    return chain[-hops] if len(chain) >= hops else peer
 
 
 def _enabled(cfg: CheckoutConfig) -> None:
@@ -129,7 +151,7 @@ async def order(request: Request, analysis_digest_: Annotated[str, Form(alias="a
                 cfg: CheckoutConfig = Depends(get_config), paypal: PayPalClient = Depends(get_paypal)):
     try:
         _enabled(cfg)
-        ORDER_LIMIT.check(_ip(request))
+        ORDER_LIMIT.check(client_key(request))
         if not DIGEST_RE.fullmatch(analysis_digest_):
             raise CheckoutError(400, "BAD_REQUEST", "Run the free analysis first.")
         return JSONResponse(await run_in_threadpool(paypal.create_order, analysis_digest_), headers={"Cache-Control": "no-store"})
@@ -157,7 +179,7 @@ async def capture(request: Request, order_id: Annotated[str, Form()],
                   cfg: CheckoutConfig = Depends(get_config), paypal: PayPalClient = Depends(get_paypal)):
     try:
         _enabled(cfg)
-        CAPTURE_LIMIT.check(_ip(request))
+        CAPTURE_LIMIT.check(client_key(request))
         return await _capture(cfg, paypal, order_id, analysis_digest_)
     except CheckoutError as e:
         return _err(e)
@@ -179,7 +201,7 @@ async def recover(
     (a later taxonomy change cannot strand a buyer). Same ownership check and idempotent capture as /capture."""
     try:
         _enabled(cfg)
-        CAPTURE_LIMIT.check(_ip(request))
+        CAPTURE_LIMIT.check(client_key(request))
         _, rtexts, jd = await _documents(analysis_mode, resume_text, job_description_text, resumes, job_description_file)
         return await _capture(cfg, paypal, order_id, analysis_digest(cfg, analysis_mode.value, rtexts, jd))
     except CheckoutError as e:
@@ -188,6 +210,7 @@ async def recover(
 
 @router.post("/premium/report", response_class=Response)
 async def report(
+    request: Request,
     delivery_token: Annotated[str, Form()],
     analysis_mode: Annotated[AnalysisMode, Form()] = AnalysisMode.SKILLS_FOCUSED,
     resume_text: Annotated[str, Form()] = "",
@@ -199,6 +222,7 @@ async def report(
 ):
     try:
         _enabled(cfg)
+        REPORT_LIMIT.check(client_key(request))
         claims = read_delivery_token(cfg, delivery_token)
         docs, rtexts, jd = await _documents(analysis_mode, resume_text, job_description_text, resumes, job_description_file)
         if analysis_digest(cfg, analysis_mode.value, rtexts, jd) != claims["d"]:
