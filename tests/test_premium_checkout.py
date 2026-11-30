@@ -372,6 +372,16 @@ def test_client_key_uses_the_trusted_hop_never_the_forgeable_left_entry():
     assert client_key(req("1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # entry our proxy appended
     assert client_key(req("6.6.6.6, 1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # forged prefix ignored
     assert client_key(req(""), trusted_hops=1) == "10.9.9.9"  # header missing: fall back to the peer
+    from starlette.datastructures import Headers
+    two_lines = SimpleNamespace(client=SimpleNamespace(host="10.9.9.9"),
+                                headers=Headers(raw=[(b"x-forwarded-for", b"6.6.6.6"), (b"x-forwarded-for", b"203.0.113.7")]))
+    assert client_key(two_lines, trusted_hops=1) == "203.0.113.7"  # a forged first header line is never used
+    import os
+    os.environ["PREMIUM_TRUSTED_PROXY_HOPS"] = "one"
+    try:
+        assert client_key(req("6.6.6.6, 203.0.113.7")) == "10.9.9.9"  # bad config: peer, no crash
+    finally:
+        del os.environ["PREMIUM_TRUSTED_PROXY_HOPS"]
 
 
 def test_rate_limiter_window_slides():

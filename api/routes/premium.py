@@ -82,11 +82,20 @@ def client_key(request: Request, trusted_hops: int | None = None) -> str:
     append to X-Forwarded-For, it is the entry N places from the RIGHT: entries further left are client-supplied and
     can be forged, so they are never used. If the header is shorter than N, the peer address is used.
     """
-    hops = int(os.environ.get("PREMIUM_TRUSTED_PROXY_HOPS", "0")) if trusted_hops is None else trusted_hops
+    if trusted_hops is None:
+        try:
+            trusted_hops = int(os.environ.get("PREMIUM_TRUSTED_PROXY_HOPS", "0"))
+        except ValueError:
+            trusted_hops = 0  # misconfigured: use the socket peer (one shared bucket fails closed), never a 500
+    hops = trusted_hops
     peer = request.client.host if request.client else "unknown"
     if hops <= 0:
         return peer
-    chain = [p.strip() for p in request.headers.get("x-forwarded-for", "").split(",") if p.strip()]
+    # Some proxies add a separate X-Forwarded-For line instead of appending; join every line in order so the
+    # client's own (forgeable) line can never be the one counted from the right.
+    getlist = getattr(request.headers, "getlist", None)
+    lines = getlist("x-forwarded-for") if getlist else [request.headers.get("x-forwarded-for", "")]
+    chain = [p.strip() for p in ",".join(lines).split(",") if p.strip()]
     return chain[-hops] if len(chain) >= hops else peer
 
 
