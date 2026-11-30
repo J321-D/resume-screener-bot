@@ -70,6 +70,11 @@ def _section_label(evidence: dict) -> str:
     return "section not detected"
 
 
+def _where(evidence: dict) -> str:
+    label=_section_label(evidence)
+    return "" if label=="section not detected" else f" (under {label})"
+
+
 def _first_evidence(finding: dict, source_document: str) -> dict | None:
     evidence=finding.get("evidence") if isinstance(finding.get("evidence"),list) else []
     return next(
@@ -92,11 +97,9 @@ def _priority_items(payload: dict) -> tuple[str, ...]:
             continue
         category=str(finding.get("category") or "Uncategorized")
         jd=_first_evidence(finding,"job_description")
-        section=_section_label(jd or {})
         surface=str((jd or {}).get("matched_surface") or display).strip()
         rows.append(
-            f'Review "{display}" ({category}; JD {section}). '
-            f'The job description explicitly contains "{surface}". '
+            f'"{display}" ({category}): the job description asks for "{surface}"{_where(jd or {})}. '
             "Add concrete résumé evidence only if it truthfully matches your experience; otherwise leave it absent."
         )
         if len(rows)>=MAX_PRIORITY_ITEMS:
@@ -121,12 +124,11 @@ def _strength_items(payload: dict) -> tuple[str, ...]:
         resume=_first_evidence(finding,"resume")
         if not resume:
             continue
-        section=_section_label(resume)
         surface=str(resume.get("matched_surface") or display).strip()
         method=str(finding.get("match_method") or "deterministic match")
         rows.append(
-            f'"{display}" is represented in résumé {section} via "{surface}" '
-            f"({method.replace('_',' ')})."
+            f'"{display}" appears in your résumé{_where(resume)} as "{surface}" '
+            f"({method.replace('_',' ')} match)."
         )
         if len(rows)>=MAX_STRENGTH_ITEMS:
             break
@@ -146,7 +148,7 @@ def _diagnostic_items(payload: dict) -> tuple[str, ...]:
             continue
         message=str(item.get("message") or "").strip()
         if message:
-            rows.append(f"{status.upper()}: {message}")
+            rows.append(f"{'Check' if status=='review' else 'Note'}: {message}")
         if len(rows)>=MAX_DIAGNOSTIC_ITEMS:
             break
     if not rows:
@@ -200,14 +202,15 @@ def generate_premium_report_for_documents(
         analysis_mode=analysis_mode.value,
         ordered_matched_keywords=matched,
         report_title="Premium Tailored Resume Review",
-        matched_label="Deterministic Coverage Represented",
-        missing_label="Deterministic Coverage To Review",
+        matched_label="Already covered in your résumé",
+        missing_label="In the job description, not found in your résumé",
+        plain_term_lists=True,
         additional_sections=[
             (
                 "Premium Coverage Snapshot",
                 [
-                    f"Contract: {plan.schema}",
                     f"{plan.coverage_label}: {score}",
+                    f"Report version: {plan.schema}",
                     "This report omits common document labels from visible terms; the coverage score still reflects the original unfiltered lexical analysis.",
                     "The premium checklist adds evidence-backed prioritization; no qualification or ATS outcome is inferred.",
                 ],

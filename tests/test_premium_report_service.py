@@ -169,3 +169,11 @@ def test_document_label_filter_is_exact_and_preserves_uncategorized_technical_te
     for technical in ('GMP','CAPA','upstream','engineering','process validation',
                       'cell culture','DOE'):
         assert _meaningful_report_term(technical)
+
+
+def test_premium_pdf_reads_as_plain_language_for_the_customer():
+    text=_pdf_text(generate_premium_report_for_documents(_documents(),AnalysisMode.SKILLS_FOCUSED))
+    assert "['" not in text and "']" not in text  # no raw Python list syntax
+    assert "section not detected" not in text
+    assert "UNAVAILABLE:" not in text and "REVIEW:" not in text
+    assert "Already covered in your résumé:" in text

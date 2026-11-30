@@ -101,6 +101,7 @@ def generate_pdf_report(
     matched_label: str = "Matched Keywords",
     missing_label: str = "Missing Keywords",
     additional_sections: list[tuple[str, list[str]]] | None = None,
+    plain_term_lists: bool = False,
 ) -> bytes:
     """Build the current report and return valid, Unicode-capable PDF bytes.
 
@@ -115,13 +116,18 @@ def generate_pdf_report(
         if ordered_matched_keywords is not None
         else sorted(matched_keywords)
     )
+    def _terms(terms: list[str]) -> str:
+        if not plain_term_lists:
+            return str(terms)
+        return ", ".join(terms) if terms else "none"
+
     report_lines = [
         _replace_unsupported_glyphs(
-            f"{matched_label}: {matched_for_report}", font
+            f"{matched_label}: {_terms(list(matched_for_report))}", font
         ),
         "",
         _replace_unsupported_glyphs(
-            f"{missing_label}: {filtered_missing_keywords[:50]}", font
+            f"{missing_label}: {_terms(list(filtered_missing_keywords[:50]))}", font
         ),
     ]
     if analysis_mode is not None:
