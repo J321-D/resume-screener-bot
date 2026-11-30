@@ -177,3 +177,41 @@ def test_premium_pdf_reads_as_plain_language_for_the_customer():
     assert "section not detected" not in text
     assert "UNAVAILABLE:" not in text and "REVIEW:" not in text
     assert "Already covered in your résumé:" in text
+
+
+def test_readiness_reports_only_observed_facts():
+    plan=build_premium_review_plan(_documents(),AnalysisMode.SKILLS_FOCUSED)
+    joined=" ".join(plan.readiness_items)
+    assert "[check] Contact" in joined  # the sample résumé has no email or phone
+    assert "Length: about" in joined
+    assert plan.improvement_sequence[0].startswith("1. Add the missing contact details")
+    assert plan.improvement_sequence[-1].endswith("check the new coverage.")
+
+
+def test_bullet_templates_never_assert_experience():
+    plan=build_premium_review_plan(_documents(),AnalysisMode.SKILLS_FOCUSED)
+    assert plan.bullet_templates and any("SQL" in t for t in plan.bullet_templates)
+    for t in plan.bullet_templates:
+        assert t.startswith("Only if you have really used") and "Otherwise leave" in t
+
+
+def test_complete_resume_passes_contact_and_heading_checks():
+    docs=_documents()
+    docs.resumes[0]=ExtractedDocument(
+        text="Ada Example\nada@example.com | (555) 010-0199 | linkedin.com/in/example\n\nEXPERIENCE\n"
+             "Built Python validation tools for 3 lines, cutting review time by 20%\n\nEDUCATION\nB.E. Biomedical\n\nSKILLS\nPython",
+        source_name="resume.txt",media_type="text/plain")
+    joined=" ".join(build_premium_review_plan(docs,AnalysisMode.SKILLS_FOCUSED).readiness_items)
+    assert "[ok] Contact" in joined and "[ok] Headings" in joined and "[ok] Measurable" in joined
+
+
+def test_uncategorized_noise_words_are_not_acted_on():
+    import dataclasses
+    docs=dataclasses.replace(_documents(),job_description=ExtractedDocument(
+        text="Associate Engineer, Development\nSKILLS\nPython quality control SQL GMP\nEXPERIENCE\nPresent results under supervision",
+        source_name="job.txt",media_type="text/plain"))
+    plan=build_premium_review_plan(docs,AnalysisMode.SKILLS_FOCUSED)
+    acted=" ".join(plan.priority_review_items+plan.bullet_templates)
+    assert "SQL" in acted
+    for noise in ('"Associate"','"Development"','"Present"','"under"','using Associate'):
+        assert noise not in acted
