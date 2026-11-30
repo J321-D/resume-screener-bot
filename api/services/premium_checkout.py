@@ -100,7 +100,8 @@ def _unb64(text: str) -> bytes:
 
 
 def issue_delivery_token(cfg: CheckoutConfig, order_id: str, digest: str, now: float | None = None) -> str:
-    body = _b64(json.dumps({"o": order_id, "d": digest, "x": int((now or time.time()) + TOKEN_TTL_SECONDS)},
+    # "e" binds the token to the PayPal environment: a sandbox token is refused by a live deployment and vice versa.
+    body = _b64(json.dumps({"o": order_id, "d": digest, "e": cfg.env, "x": int((now or time.time()) + TOKEN_TTL_SECONDS)},
                            separators=(",", ":")).encode())
     sig = _b64(hmac.new(cfg.signing_secret, ("token-v1|" + body).encode(), hashlib.sha256).digest())
     return f"{body}.{sig}"
@@ -113,6 +114,8 @@ def read_delivery_token(cfg: CheckoutConfig, token: str, now: float | None = Non
         if not hmac.compare_digest(sig, expected):
             raise ValueError
         claims = json.loads(_unb64(body))
+        if claims.get("e") != cfg.env:
+            raise ValueError
     except Exception:
         raise CheckoutError(403, "INVALID_TOKEN", "This download link is not valid.") from None
     if claims.get("x", 0) < (now or time.time()):

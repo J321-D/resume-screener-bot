@@ -2,10 +2,13 @@
 
 import { useEffect, useRef, useState } from "react";
 
-import { premiumCapture, premiumCreateOrder, premiumPreview, premiumReport, type PremiumPreview } from "@/lib/api";
+import { premiumCapture, premiumCreateOrder, premiumPreview, premiumRecover, premiumReport, type PremiumPreview } from "@/lib/api";
 import type { AnalysisInputs, PublicError } from "@/lib/contracts";
 
-type Stage = "idle" | "previewing" | "ready" | "paying" | "awaiting" | "capturing" | "delivering" | "done" | "error";
+type Stage = "idle" | "previewing" | "ready" | "unavailable" | "paying" | "awaiting" | "capturing" | "delivering" | "done" | "error";
+
+/** Preview answers that a retry cannot change: show the reason, no retry button and no price. */
+const NOT_FOR_SALE = new Set(["NOT_USEFUL_FOR_THIS_JOB", "USE_SKILLS_FOCUSED"]);
 
 interface Props {
   inputs: AnalysisInputs;
@@ -41,7 +44,10 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
     setStage("previewing");
     premiumPreview(inputs)
       .then((p) => { setPreview(p); setStage("ready"); })
-      .catch((e) => { setError(messageOf(e)); setStage("error"); });
+      .catch((e) => {
+        setError(messageOf(e));
+        setStage(NOT_FOR_SALE.has((e as Partial<PublicError>)?.code ?? "") ? "unavailable" : "error");
+      });
   }
 
   useEffect(() => {
@@ -81,17 +87,28 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
     }
   }
 
-  async function complete(id: string | null = orderId) {
-    if (!preview || !id || inFlight.current) return;
+  async function complete(id: string | null = orderId, recovering = false) {
+    if (!id || inFlight.current || (!preview && !recovering)) return;
+    const before = stage;
     inFlight.current = true;
     setError(null);
     try {
       if (!token.current) {
         setStage("capturing");
-        token.current = (await premiumCapture(id, preview.analysis_digest)).delivery_token;
+        // Recovery works from the documents alone, so it never depends on a successful preview.
+        token.current = (recovering || !preview
+          ? await premiumRecover(inputs, id)
+          : await premiumCapture(id, preview.analysis_digest)).delivery_token;
       }
       setStage("delivering");
-      const blob = await premiumReport(inputs, token.current);
+      let blob: Blob;
+      try {
+        blob = await premiumReport(inputs, token.current);
+      } catch (e) {
+        if ((e as Partial<PublicError>)?.code !== "TOKEN_EXPIRED") throw e;
+        token.current = (await premiumRecover(inputs, id)).delivery_token;  // expired link: fetch a fresh one once
+        blob = await premiumReport(inputs, token.current);
+      }
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -102,7 +119,7 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
       setStage("done");
     } catch (e) {
       setError(messageOf(e));
-      setStage(token.current ? "done" : id ? "awaiting" : "ready");
+      setStage(token.current ? "done" : recovering ? before : id ? "awaiting" : "ready");
     } finally {
       inFlight.current = false;
     }
@@ -110,14 +127,30 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
 
   if (stale) return null;
   const support = preview?.support_email;
+  const recoveryForm = (
+    <details>
+      <summary>Already paid?</summary>
+      <p className="small">Use the same résumé, job description and analysis mode you paid for.</p>
+      <label htmlFor="premium-recovery">Recovery code (PayPal order ID) from the PayPal return page</label>
+      <input id="premium-recovery" value={recovery} onChange={(e) => setRecovery(e.target.value.trim().toUpperCase())} />
+      <button className="button button-quiet" type="button" disabled={!/^[A-Z0-9]{8,64}$/.test(recovery)}
+        onClick={() => { token.current = null; setOrderId(recovery); void complete(recovery, true); }}>Get my report</button>
+    </details>
+  );
   return (
     <section className="premium-checkout panel" aria-labelledby="premium-auto-title">
-      <p className="eyebrow">Optional · ${preview?.price_usd ?? "9.00"} one time{preview?.sandbox ? " · SANDBOX TEST MODE" : ""}</p>
+      {stage !== "unavailable" && (
+        <p className="eyebrow">Optional · ${preview?.price_usd ?? "9.00"} one time{preview?.sandbox ? " · SANDBOX TEST MODE" : ""}</p>
+      )}
       <h2 id="premium-auto-title">Premium Tailored Resume Review</h2>
       {stage === "previewing" && <p>Preparing your preview…</p>}
       {stage === "error" && !preview && (
-        <button className="button button-quiet" type="button" onClick={loadPreview}>Retry preview</button>
+        <>
+          <button className="button button-quiet" type="button" onClick={loadPreview}>Retry preview</button>
+          {recoveryForm}
+        </>
       )}
+      {stage === "unavailable" && recoveryForm}
       {preview && (
         <>
           <p>
@@ -135,14 +168,8 @@ export function PremiumAutomatedCheckout({ inputs, stale }: Props) {
       {stage === "ready" && (
         <>
           <button className="button button-primary" type="button" onClick={() => void pay()}>Pay $9 with PayPal</button>
-          <details>
-            <summary>Already paid?</summary>
-            <p className="small">Use the same résumé, job description and analysis mode you paid for.</p>
-            <label htmlFor="premium-recovery">Recovery code (PayPal order ID) from the PayPal return page</label>
-            <input id="premium-recovery" value={recovery} onChange={(e) => setRecovery(e.target.value.trim().toUpperCase())} />
-            <button className="button button-quiet" type="button" disabled={!/^[A-Z0-9]{8,64}$/.test(recovery)}
-              onClick={() => { setOrderId(recovery); void complete(recovery); }}>Get my report</button>
-          </details>
+          {recoveryForm}
+
         </>
       )}
       {stage === "paying" && <p>Opening PayPal…</p>}

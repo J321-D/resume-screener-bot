@@ -144,14 +144,26 @@ export function premiumCapture(orderId: string, digest: string) {
   return premiumJson<{ delivery_token: string }>("/api/v1/premium/capture", form);
 }
 
+/** "Already paid?" and expired-link recovery from the documents themselves; never needs a preview. */
+export function premiumRecover(inputs: AnalysisInputs, orderId: string) {
+  const form = buildAnalysisForm(inputs);
+  form.set("order_id", orderId);
+  return premiumJson<{ delivery_token: string }>("/api/v1/premium/recover", form);
+}
+
 export async function premiumReport(inputs: AnalysisInputs, deliveryToken: string): Promise<Blob> {
   const form = buildAnalysisForm(inputs);
   form.set("delivery_token", deliveryToken);
   const response = await request("/api/v1/premium/report", { method: "POST", body: form });
   if (!response.ok || !response.headers.get("content-type")?.toLowerCase().startsWith("application/pdf")) {
     let message = "The premium report could not be generated. Your payment is safe; try again or contact support.";
-    try { message = ((await response.json()) as { error?: { message?: string } }).error?.message ?? message; } catch { /* keep default */ }
-    throw { code: "premium_report_failed", message } satisfies PublicError;
+    let code = "premium_report_failed";
+    try {
+      const err = ((await response.json()) as { error?: { code?: string; message?: string } }).error;
+      message = err?.message ?? message;
+      code = err?.code ?? code;  // keep the server code so the UI can recover an expired link
+    } catch { /* keep defaults */ }
+    throw { code, message } satisfies PublicError;
   }
   return response.blob();
 }
