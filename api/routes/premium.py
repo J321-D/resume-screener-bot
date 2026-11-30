@@ -10,7 +10,8 @@ from starlette.concurrency import run_in_threadpool
 
 from api.services.document_service import prepare_documents
 from api.services.premium_checkout import (CheckoutConfig, CheckoutError, PayPalClient, analysis_digest,
-                                           issue_delivery_token, read_delivery_token, verify_paid_order)
+                                           issue_delivery_token, order_matches_digest, read_delivery_token,
+                                           verify_paid_order)
 from api.services.premium_report_service import build_premium_review_plan, generate_premium_report_for_documents
 from resume_screener.models import AnalysisMode
 
@@ -64,6 +65,10 @@ async def preview(
         _enabled(cfg)
         docs, rtexts, jd = await _documents(analysis_mode, resume_text, job_description_text, resumes, job_description_file)
         plan = await run_in_threadpool(build_premium_review_plan, docs, analysis_mode)
+        if not plan.actionable:
+            raise CheckoutError(422, "NOT_USEFUL_FOR_THIS_JOB",
+                                "This job description has no recognizable skills, tools or credentials to review, so the "
+                                "premium review would add nothing. The free scan is all you need here.")
         return JSONResponse({
             "analysis_digest": analysis_digest(cfg, analysis_mode.value, rtexts, jd),
             "price_usd": "9.00",
@@ -96,6 +101,11 @@ async def capture(order_id: Annotated[str, Form()], analysis_digest_: Annotated[
         _enabled(cfg)
         if not ORDER_ID_RE.fullmatch(order_id) or not DIGEST_RE.fullmatch(analysis_digest_):
             raise CheckoutError(400, "BAD_REQUEST", "Invalid payment reference.")
+        # Check the order belongs to these documents BEFORE charging it, so an approved order cannot be
+        # captured by someone who submits a different analysis.
+        before = await run_in_threadpool(paypal.get_order, order_id)
+        if not order_matches_digest(before, analysis_digest_):
+            raise CheckoutError(403, "WRONG_ANALYSIS", "This payment belongs to different documents.")
         result = await run_in_threadpool(paypal.capture_and_fetch, order_id)
         verify_paid_order(result, analysis_digest_)
         return JSONResponse({"delivery_token": issue_delivery_token(cfg, order_id, analysis_digest_)},

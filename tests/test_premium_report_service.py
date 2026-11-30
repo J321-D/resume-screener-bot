@@ -215,3 +215,23 @@ def test_uncategorized_noise_words_are_not_acted_on():
     assert "SQL" in acted
     for noise in ('"Associate"','"Development"','"Present"','"under"','using Associate'):
         assert noise not in acted
+
+
+def test_readiness_copy_and_measurement_edge_cases():
+    import dataclasses
+    docs=dataclasses.replace(_documents(),resumes=[ExtractedDocument(
+        text="EDUCATION\nB.E. Biomedical Engineering, Example University, graduating in May 2026\nPython",
+        source_name="r.txt",media_type="text/plain")])
+    joined=" ".join(build_premium_review_plan(docs,AnalysisMode.SKILLS_FOCUSED).readiness_items)
+    assert "no an " not in joined and "no a " not in joined and "no email address or phone number" in joined
+    assert "0 of 1 descriptive lines" in joined  # a graduation year is not a measurable result
+    one=dataclasses.replace(_documents(),resumes=[ExtractedDocument(text="Python",source_name="r.txt")])
+    assert "about 1 word." in " ".join(build_premium_review_plan(one,AnalysisMode.SKILLS_FOCUSED).readiness_items)
+
+
+def test_uncategorized_only_job_is_not_actionable():
+    import dataclasses
+    docs=dataclasses.replace(_documents(),job_description=ExtractedDocument(
+        text="cheerful friendly people person, apply today",source_name="j.txt",media_type="text/plain"))
+    plan=build_premium_review_plan(docs,AnalysisMode.SKILLS_FOCUSED)
+    assert plan.actionable is False and not plan.bullet_templates

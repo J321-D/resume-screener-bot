@@ -39,5 +39,7 @@ docs = PreparedDocuments(resumes=[ExtractedDocument(text=RESUME, source_name="sa
                          job_description=ExtractedDocument(text=JOB, source_name="sample_job.txt", media_type="text/plain"),
                          resume_label="sample_resume.txt", input_mode="pasted_text", warnings=[])
 out = Path(sys.argv[1] if len(sys.argv) > 1 else "premium_report_sample.pdf")
-out.write_bytes(generate_premium_report_for_documents(docs, AnalysisMode.SKILLS_FOCUSED))
+out.write_bytes(generate_premium_report_for_documents(
+    docs, AnalysisMode.SKILLS_FOCUSED,
+    sample_notice="SAMPLE: generated from a fictional résumé (Sam Placeholder) and a fictional job posting. Not a real person."))
 print(out)

@@ -120,6 +120,15 @@ def read_delivery_token(cfg: CheckoutConfig, token: str, now: float | None = Non
     return claims
 
 
+def order_matches_digest(order: dict, digest: str) -> bool:
+    """True if the order's single purchase unit carries this analysis digest as custom_id (checked before capture)."""
+    units = order.get("purchase_units") or []
+    if len(units) != 1:
+        return False
+    cid = units[0].get("custom_id")
+    return isinstance(cid, str) and hmac.compare_digest(cid, digest)
+
+
 def verify_paid_order(order: dict, digest: str) -> str:
     """Return the capture id if the order is a completed $9.00 USD payment for this digest."""
     if order.get("status") != "COMPLETED":

@@ -59,16 +59,30 @@ class PremiumReviewPlan:
     guardrails: tuple[str, ...]
     readiness_items: tuple[str, ...] = field(default=())
     acted_on_terms: frozenset = field(default=frozenset())
+    actionable: bool = True  # False: nothing categorized to review, so the review must not be sold
     bullet_templates: tuple[str, ...] = field(default=())
     improvement_sequence: tuple[str, ...] = field(default=())
 
 
 def _findings(payload: dict) -> list[dict]:
-    """Findings the premium report acts on. Uncategorized words (job-title words, "under", "present") are noise
-    for a paying customer, so they are dropped whenever the analysis categorized anything at all."""
+    """Findings the premium report acts on: categorized skills, tools and credentials only. Uncategorized words
+    (job-title words, "under", "cheerful") are noise for a paying customer and are never turned into priorities."""
     findings=[f for f in (payload.get("findings") if isinstance(payload.get("findings"),list) else []) if isinstance(f,dict)]
-    categorized=[f for f in findings if str(f.get("category") or "Uncategorized")!="Uncategorized"]
-    return categorized or findings
+    return [f for f in findings if str(f.get("category") or "Uncategorized")!="Uncategorized"]
+
+
+def _borrow_categories(payload: dict, documents: PreparedDocuments, analysis_mode: AnalysisMode) -> None:
+    """Full-lexical findings carry no category. Label them from the skills-focused classifier so the premium review
+    can still tell real skills (SQL, MATLAB) from ordinary words, without changing the free analysis."""
+    findings=[f for f in (payload.get("findings") or []) if isinstance(f,dict)]
+    if not findings or any(f.get("category") for f in findings) or analysis_mode==AnalysisMode.SKILLS_FOCUSED:
+        return
+    skills=build_v2_response(documents,AnalysisMode.SKILLS_FOCUSED,
+                             analyze_documents(documents,AnalysisMode.SKILLS_FOCUSED)).model_dump(mode="json")
+    known={str(f.get("display_term") or "").strip().lower():f.get("category")
+           for f in (skills.get("findings") or []) if isinstance(f,dict) and f.get("category")}
+    for f in findings:
+        f["category"]=known.get(str(f.get("display_term") or "").strip().lower())
 
 
 def _section_label(evidence: dict) -> str:
@@ -174,6 +188,8 @@ _EMAIL=re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 _PHONE=re.compile(r"(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
 _PROFILE=re.compile(r"(linkedin\.com/|github\.com/)",re.I)
 _CORE_SECTIONS=("experience","education","skills")
+# A number that measures something: %, $, or a figure that is not a bare year such as 2026.
+_MEASURE=re.compile(r"[%$]|\b(?!(?:19|20)\d{2}\b)\d+(?:[.,]\d+)?\b")
 MAX_BULLET_TEMPLATES=5
 
 
@@ -184,9 +200,9 @@ def _readiness_items(documents: PreparedDocuments) -> tuple[str, ...]:
         text=doc.text or ""
         found={s.normalized_type for s in detect_sections(doc,f"resume-{i}")}
         prefix="" if len(documents.resumes)==1 else f"{doc.source_name}: "
-        contact=[n for n,ok in (("an email address",_EMAIL.search(text)),("a phone number",_PHONE.search(text)),
-                                ("a LinkedIn or GitHub link",_PROFILE.search(text))) if ok]
-        missing=[n for n in ("an email address","a phone number") if n not in contact]
+        contact=[n for n,ok in (("email address",_EMAIL.search(text)),("phone number",_PHONE.search(text)),
+                                ("LinkedIn or GitHub link",_PROFILE.search(text))) if ok]
+        missing=[n for n in ("email address","phone number") if n not in contact]
         rows.append(prefix+("[ok] Contact: found "+", ".join(contact)+"." if not missing else
                             "[check] Contact: no "+" or ".join(missing)+" found in the text. Recruiters need a way to reach you."))
         absent=[s for s in _CORE_SECTIONS if s not in found]
@@ -195,10 +211,11 @@ def _readiness_items(documents: PreparedDocuments) -> tuple[str, ...]:
         lines=[ln.strip(" -*\u2022\t") for ln in text.splitlines()]
         statements=[ln for ln in lines if len(ln.split())>=6]
         if statements:
-            numbered=sum(1 for ln in statements if re.search(r"\d",ln))
+            numbered=sum(1 for ln in statements if _MEASURE.search(ln))
             rows.append(prefix+f"[{'ok' if numbered*2>=len(statements) else 'check'}] Measurable detail: {numbered} of {len(statements)} "
                         "descriptive lines contain a number (count, %, time, size). Add numbers only where you know them.")
-        rows.append(prefix+f"[info] Length: about {len(text.split())} words.")
+        n=len(text.split())
+        rows.append(prefix+f"[info] Length: about {n} word{'' if n==1 else 's'}.")
     return tuple(rows)
 
 
@@ -226,7 +243,7 @@ def _improvement_sequence(readiness: tuple[str, ...], priority: tuple[str, ...])
     if any("[check] No heading" in r for r in readiness):
         steps.append("Add clear section headings for any missing core section.")
     if priority and not priority[0].startswith("No actionable"):
-        steps.append(f"Go through the {len(priority)} priority term(s) above; add evidence only for the ones that are true for you.")
+        steps.append(f"Go through the {len(priority)} priority term(s) in the Priority Review Checklist; add evidence only for the ones that are true for you.")
     if any("[check] Measurable" in r for r in readiness):
         steps.append("Add a number (scale, frequency, result) to the lines where you know it.")
     steps.append("Re-run the free scan on your updated résumé to check the new coverage.")
@@ -240,6 +257,7 @@ def build_premium_review_plan(
     analysis=analyze_documents(documents,analysis_mode)
     evidence=build_v2_response(documents,analysis_mode,analysis)
     payload=evidence.model_dump(mode="json")
+    _borrow_categories(payload,documents,analysis_mode)
     priority=_priority_items(payload)
     readiness=_readiness_items(documents)
     return PremiumReviewPlan(
@@ -257,6 +275,7 @@ def build_premium_review_plan(
             "The service does not retain résumé/JD text after the request lifecycle.",
         ),
         readiness_items=readiness,
+        actionable=bool(_findings(payload)),
         acted_on_terms=frozenset(str(f.get("display_term") or "").strip().lower() for f in _findings(payload)),
         bullet_templates=_bullet_templates(payload),
         improvement_sequence=_improvement_sequence(readiness,priority),
@@ -266,6 +285,7 @@ def build_premium_review_plan(
 def generate_premium_report_for_documents(
     documents: PreparedDocuments,
     analysis_mode: AnalysisMode,
+    sample_notice: str | None = None,
 ) -> bytes:
     """Generate the internal premium fulfillment artifact from request-scoped data."""
     analysis=analyze_documents(documents,analysis_mode)
@@ -289,7 +309,7 @@ def generate_premium_report_for_documents(
         matched_label="Already covered in your résumé",
         missing_label="In the job description, not found in your résumé",
         plain_term_lists=True,
-        additional_sections=[
+        additional_sections=([("Sample Notice",[sample_notice])] if sample_notice else [])+[
             (
                 "Premium Coverage Snapshot",
                 [

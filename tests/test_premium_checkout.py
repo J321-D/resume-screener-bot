@@ -213,6 +213,13 @@ def test_capture_bound_to_digest(env):
     fake.orders[oid]["approved"] = True
     cp = client.post("/api/v1/premium/capture", data={"order_id": oid, "analysis_digest": "f" * 32})
     assert cp.status_code == 403
+    assert fake.orders[oid]["capture"] is None  # refused BEFORE charging, not after
+
+
+def test_preview_refuses_to_sell_when_nothing_is_reviewable(env):
+    client, _, _ = env
+    pv = client.post("/api/v1/premium/preview", data={**DOCS, "job_description_text": "cheerful friendly people person, apply today"})
+    assert pv.status_code == 422 and pv.json()["error"]["code"] == "NOT_USEFUL_FOR_THIS_JOB"
 
 
 def test_refunded_payment_stops_delivery(env):
