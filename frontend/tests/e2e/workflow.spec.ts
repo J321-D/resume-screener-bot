@@ -376,6 +376,9 @@ test("uses Gap Mode as a session-only ordered review mission", async ({ page }) 
 });
 
 test("walks, presents, and reports the same result without persistence", async ({ page }) => {
+  // The walkthrough scrolls each stage into view; smooth scrolling can move the stage buttons under the
+  // pointer between Playwright's stability check and the click. Reduced motion makes the scroll instant.
+  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.route("**/api/v2/analyze", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(reviewPayload) }));
   await page.goto("/");
   await page.waitForLoadState("networkidle");
