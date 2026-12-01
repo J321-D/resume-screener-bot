@@ -73,6 +73,18 @@ Frontend: `NEXT_PUBLIC_PREMIUM_AUTOMATED_CHECKOUT=1`.
 4. Approve live: set live credentials, `PAYPAL_ENV=live`, `PREMIUM_LIVE_APPROVED=1`, then turn on both flags. Rollback: unset either flag (every endpoint returns 404).
 
 ## Known limits (accepted for launch volume)
-* `/premium/order` has no rate limit; abuse only creates unpaid PayPal orders (no charge, no cost).
+* Rate limits (in-process, per client): 10 new orders, 30 capture/recover attempts and 60 report downloads per 10
+  minutes; 429 with `Retry-After: 600`. Idle clients are swept once per window, so memory stays bounded. Each API
+  instance limits separately (looser, never tighter).
+* **Client identity behind a proxy (required before release):** set `PREMIUM_TRUSTED_PROXY_HOPS` to the number of
+  proxies in front of the API that each append to `X-Forwarded-For` (0 = none, the default). The limiter then uses the
+  entry that many places from the right; entries further left are client-supplied and never trusted. Do **not** use
+  uvicorn `--forwarded-allow-ips=*` for this. Verify the value on the chosen host before release: if it is wrong, all
+  buyers share one bucket (the proxy's address) and checkout can be blocked for everyone.
+* Delivery tokens carry the PayPal environment (`e`); a sandbox token is refused by a live deployment.
+* `/premium/recover` ("Already paid?" and expired links) works from the documents alone, so recovery never depends on
+  a successful preview. An expired link is replaced once automatically.
+* A preview that cannot be sold (`NOT_USEFUL_FOR_THIS_JOB`, or `USE_SKILLS_FOCUSED` when only multi-word skills
+  exist and full-lexical mode cannot see them) shows its reason with no retry button and no price.
 * One review per résumé/job/mode combination; a different analysis mode is a different purchase.
 * Each premium request re-reads PayPal; at launch volume this is well within PayPal's limits.

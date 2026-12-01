@@ -106,7 +106,8 @@ def test_premium_fulfillment_is_unreachable_unless_checkout_is_enabled(monkeypat
     assert "/api/v1/report" in paths
     premium=sorted(p for p in paths if "premium" in p.lower())
     assert premium == ["/api/v1/premium/capture", "/api/v1/premium/order",
-                       "/api/v1/premium/preview", "/api/v1/premium/report"]
+                       "/api/v1/premium/preview", "/api/v1/premium/recover",
+                       "/api/v1/premium/report"]
     for path in premium:
         assert client.post(path, data={"analysis_digest":"0"*32,"order_id":"ORDER0001",
                                         "delivery_token":"x"}).status_code == 404

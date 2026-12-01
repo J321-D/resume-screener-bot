@@ -106,6 +106,8 @@ def _raises(exc, match=None):
 
 @contextlib.contextmanager
 def make_env():
+    for limiter in premium_routes.LIMITERS:  # process-wide state; CI runs unittest, so reset here, not in a fixture
+        limiter.reset()
     fake = FakePayPal()
     state = {"cfg": cfg()}
     app.dependency_overrides[premium_routes.get_config] = lambda: state["cfg"]
@@ -341,6 +343,96 @@ class PremiumCheckoutTests(unittest.TestCase):
     """Runs every test_* function above under `python -m unittest` (CI does not install pytest)."""
 
 
+
+# --- pre-live round (V11): rate limits, recovery, token environment, mode guidance ---------------------------
+
+def test_order_creation_is_rate_limited_per_ip(env):
+    client, _, _ = env
+    digest = client.post("/api/v1/premium/preview", data=DOCS).json()["analysis_digest"]
+    codes = [client.post("/api/v1/premium/order", data={"analysis_digest": digest}).status_code for _ in range(11)]
+    assert codes[0] == 200 and codes[-1] == 429  # the 11th order in 10 minutes is refused
+    r = client.post("/api/v1/premium/order", data={"analysis_digest": digest})
+    assert r.json()["error"]["code"] == "RATE_LIMITED" and r.headers["retry-after"] == "600"
+
+
+def test_rate_limiter_forgets_idle_clients():
+    from api.routes.premium import _RateLimiter
+    lim = _RateLimiter(5, 60)
+    for i in range(1000):
+        lim.check(f"10.0.{i // 256}.{i % 256}", now=1.0)
+    lim.check("x", now=100.0)  # a later window sweeps every key whose last hit is older than the window
+    assert len(lim._hits) == 1
+
+
+def test_client_key_uses_the_trusted_hop_never_the_forgeable_left_entry():
+    from types import SimpleNamespace
+    from api.routes.premium import client_key
+    req = lambda xff, peer="10.9.9.9": SimpleNamespace(client=SimpleNamespace(host=peer), headers={"x-forwarded-for": xff})
+    assert client_key(req("1.1.1.1, 203.0.113.7"), trusted_hops=0) == "10.9.9.9"  # no proxy: socket peer
+    assert client_key(req("1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # entry our proxy appended
+    assert client_key(req("6.6.6.6, 1.1.1.1, 203.0.113.7"), trusted_hops=1) == "203.0.113.7"  # forged prefix ignored
+    assert client_key(req(""), trusted_hops=1) == "10.9.9.9"  # header missing: fall back to the peer
+    from starlette.datastructures import Headers
+    two_lines = SimpleNamespace(client=SimpleNamespace(host="10.9.9.9"),
+                                headers=Headers(raw=[(b"x-forwarded-for", b"6.6.6.6"), (b"x-forwarded-for", b"203.0.113.7")]))
+    assert client_key(two_lines, trusted_hops=1) == "203.0.113.7"  # a forged first header line is never used
+    import os
+    os.environ["PREMIUM_TRUSTED_PROXY_HOPS"] = "one"
+    try:
+        assert client_key(req("6.6.6.6, 203.0.113.7")) == "10.9.9.9"  # bad config: peer, no crash
+    finally:
+        del os.environ["PREMIUM_TRUSTED_PROXY_HOPS"]
+
+
+def test_rate_limiter_window_slides():
+    from api.routes.premium import _RateLimiter
+    lim = _RateLimiter(2, 60)
+    lim.check("a", now=0); lim.check("a", now=1)
+    with _raises(CheckoutError) as e:
+        lim.check("a", now=2)
+    assert e.value.code == "RATE_LIMITED"
+    lim.check("b", now=2)  # other clients unaffected
+    lim.check("a", now=61)  # the oldest hit left the window
+
+
+def test_recover_issues_a_token_from_the_documents_without_a_preview(env):
+    client, fake, _ = env
+    _, oid, cp = _buy(client, fake)
+    assert cp.status_code == 200
+    rc = client.post("/api/v1/premium/recover", data={**DOCS, "order_id": oid})
+    assert rc.status_code == 200
+    rep = client.post("/api/v1/premium/report", data={**DOCS, "delivery_token": rc.json()["delivery_token"]})
+    assert rep.status_code == 200 and rep.content[:4] == b"%PDF"
+    other = client.post("/api/v1/premium/recover", data={**DOCS, "job_description_text": "Python GMP", "order_id": oid})
+    assert other.status_code == 403  # recovery is bound to the paid documents too
+
+
+def test_recover_never_charges_an_order_for_other_documents(env):
+    client, fake, _ = env
+    digest = client.post("/api/v1/premium/preview", data=DOCS).json()["analysis_digest"]
+    oid = client.post("/api/v1/premium/order", data={"analysis_digest": digest}).json()["order_id"]
+    fake.orders[oid]["approved"] = True
+    r = client.post("/api/v1/premium/recover", data={**DOCS, "job_description_text": "Python GMP", "order_id": oid})
+    assert r.status_code == 403 and fake.orders[oid]["capture"] is None
+
+
+def test_sandbox_token_is_refused_by_a_live_deployment():
+    tok = issue_delivery_token(cfg(env="sandbox"), "ORDER0001", "a" * 32)
+    assert read_delivery_token(cfg(env="sandbox"), tok)["e"] == "sandbox"
+    with _raises(CheckoutError) as e:
+        read_delivery_token(cfg(env="live"), tok)
+    assert e.value.code == "INVALID_TOKEN"
+
+
+def test_full_lexical_with_only_multiword_skills_points_to_skills_focused(env):
+    client, _, _ = env
+    jd = "Requirements: design of experiments and technology transfer experience."
+    sf = client.post("/api/v1/premium/preview", data={**DOCS, "job_description_text": jd})
+    assert sf.status_code == 200 and "design of experiments" in sf.json()["priority_items_preview"][0]
+    fl = client.post("/api/v1/premium/preview", data={**DOCS, "job_description_text": jd, "analysis_mode": "Full lexical analysis"})
+    assert fl.status_code == 422 and fl.json()["error"]["code"] == "USE_SKILLS_FOCUSED"
+
+
 def _bind(fn):
     def method(self):
         if "env" in inspect.signature(fn).parameters:
@@ -356,3 +448,4 @@ for _name, _fn in list(globals().items()):
     if _name.startswith("test_") and callable(_fn):
         setattr(PremiumCheckoutTests, _name, _bind(_fn))
         del globals()[_name]  # avoid double collection under pytest
+
