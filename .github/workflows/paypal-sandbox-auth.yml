@@ -1,0 +1,73 @@
+name: PayPal sandbox authentication check
+
+# No PR, scheduled, push, or live-payment trigger.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: paypal-sandbox-auth
+  cancel-in-progress: false
+
+jobs:
+  authenticate:
+    if: ${{ github.repository == 'J321-D/resume-screener-bot' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    environment: paypal-sandbox
+    timeout-minutes: 3
+    steps:
+      # No checkout, third-party actions, package installs, artifacts, or user-supplied URLs.
+      - name: Verify sandbox OAuth credentials (no transactions)
+        shell: bash
+        env:
+          PAYPAL_CLIENT_ID: ${{ secrets.PAYPAL_CLIENT_ID }}
+          PAYPAL_CLIENT_SECRET: ${{ secrets.PAYPAL_CLIENT_SECRET }}
+        run: |
+          python3 -I - <<'PY'
+          import base64
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          cid = os.environ.get("PAYPAL_CLIENT_ID", "")
+          secret = os.environ.get("PAYPAL_CLIENT_SECRET", "")
+          if not cid.strip() or not secret.strip():
+              sys.exit("Sandbox environment credentials missing.")
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = urllib.request.build_opener(
+              urllib.request.ProxyHandler({}), NoRedirect()
+          )
+          auth = base64.b64encode((cid + ":" + secret).encode()).decode("ascii")
+          request = urllib.request.Request(
+              "https://api-m.sandbox.paypal.com/v1/oauth2/token",
+              data=b"grant_type=client_credentials",
+              headers={
+                  "Authorization": "Basic " + auth,
+                  "Content-Type": "application/x-www-form-urlencoded",
+                  "Accept": "application/json",
+              },
+              method="POST",
+          )
+          try:
+              with opener.open(request, timeout=20) as response:
+                  body = json.loads(response.read(65536))
+                  if (response.status != 200
+                      or not isinstance(body, dict)
+                      or not isinstance(body.get("access_token"), str)
+                      or not body["access_token"]
+                      or str(body.get("token_type", "")).lower() != "bearer"):
+                      sys.exit("Sandbox authentication returned an invalid result.")
+          except urllib.error.HTTPError as error:
+              sys.exit(f"Sandbox authentication rejected: HTTP {error.code}")
+          except Exception:
+              sys.exit("Sandbox authentication could not be verified.")
+          print("PASS: PayPal sandbox OAuth authentication (HTTP 200).")
+          print("No order, capture, refund, or live payment was attempted.")
+          PY
