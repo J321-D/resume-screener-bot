@@ -16,6 +16,7 @@ from api.middleware import RequestBodyLimitMiddleware
 from api.routes.analysis import router as analysis_router
 from api.routes.analysis_v2 import router as analysis_v2_router
 from api.routes.health import router as health_router
+from api.routes.premium import router as premium_router
 from api.routes.reports import router as reports_router
 from api.schemas import ErrorDetail, ErrorResponse
 
@@ -36,7 +37,7 @@ class SensitiveResponseCacheMiddleware(BaseHTTPMiddleware):
             "/api/v1/analyze",
             "/api/v1/report",
             "/api/v2/analyze",
-        }:
+        } or request.url.path.startswith("/api/v1/premium/"):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -100,4 +101,5 @@ async def unexpected_error_handler(request: Request, error: Exception) -> JSONRe
 app.include_router(health_router, prefix="/api/v1", tags=["health"])
 app.include_router(analysis_router, prefix="/api/v1", tags=["analysis"])
 app.include_router(reports_router, prefix="/api/v1", tags=["reports"])
+app.include_router(premium_router, prefix="/api/v1", tags=["premium"])
 app.include_router(analysis_v2_router, prefix="/api/v2", tags=["analysis-v2"])

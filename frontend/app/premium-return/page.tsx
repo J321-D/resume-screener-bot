@@ -4,8 +4,10 @@ import { notFound } from "next/navigation";
 
 import { Footer } from "@/components/shell/footer";
 import { Navigation } from "@/components/shell/navigation";
+import { PremiumReturnNotifier } from "@/components/revenue/premium-return-notifier";
 import {
   PREMIUM_CHECKOUT_PRICE_USD,
+  premiumAutomatedCheckoutEnabled,
   premiumPaidCheckoutEnabled,
 } from "@/lib/revenue-experiment";
 
@@ -16,6 +18,22 @@ export const metadata: Metadata = {
 };
 
 export default function PremiumReturnPage() {
+  if (premiumAutomatedCheckoutEnabled()) {
+    return (
+      <>
+        <Navigation />
+        <main id="main-content">
+          <article className="prose-page shell premium-interest-page">
+            <p className="eyebrow">Premium review</p>
+            <h1>Payment approved. Go back to your original tab.</h1>
+            <p>Your report is generated in the tab where you ran the analysis, after the server confirms the payment with PayPal. You can close this tab.</p>
+            <PremiumReturnNotifier />
+          </article>
+        </main>
+        <Footer />
+      </>
+    );
+  }
   if (!premiumPaidCheckoutEnabled()) notFound();
 
   return (
