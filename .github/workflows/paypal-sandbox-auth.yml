@@ -65,7 +65,25 @@ jobs:
                       or str(body.get("token_type", "")).lower() != "bearer"):
                       sys.exit("Sandbox authentication returned an invalid result.")
           except urllib.error.HTTPError as error:
-              sys.exit(f"Sandbox authentication rejected: HTTP {error.code}")
+              # Fixed categories only: never log the response body or server strings.
+              kind = None
+              try:
+                  payload = json.loads(error.read(4096))
+                  if isinstance(payload, dict):
+                      kind = payload.get("error")
+              except Exception:
+                  pass
+              if kind == "invalid_client":
+                  sys.exit("Sandbox rejected the client credential pair.")
+              if error.code == 401:
+                  sys.exit("Sandbox authentication denied.")
+              if error.code == 403:
+                  sys.exit("Sandbox access forbidden.")
+              if error.code == 429:
+                  sys.exit("Sandbox rate limited the request.")
+              if 500 <= error.code <= 599:
+                  sys.exit("Sandbox service returned a server error.")
+              sys.exit("Sandbox rejected the OAuth request.")
           except Exception:
               sys.exit("Sandbox authentication could not be verified.")
           print("PASS: PayPal sandbox OAuth authentication (HTTP 200).")
