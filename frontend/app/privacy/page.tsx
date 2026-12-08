@@ -73,6 +73,16 @@ export default function PrivacyPage() {
         refresh, or tab close releases application references without claiming
         secure browser-memory erasure.
       </p>
+      <h2>Optional paid review (only when offered)</h2>
+      <p>
+        If the optional $9 Premium Tailored Resume Review is offered and you buy it, payment is handled
+        by PayPal; card and bank details never reach this site. PayPal receives only the price, a product
+        description and an opaque analysis fingerprint (a keyed hash that cannot be turned back into your
+        text). Your résumé and job-description text are never sent to PayPal. To deliver the report, your
+        browser re-sends the documents from the same tab; the server checks the payment with PayPal,
+        generates the PDF in that request and keeps no copy. This site keeps no payment database: PayPal&apos;s
+        records are the system of record for receipts and refunds.
+      </p>
       <h2>Infrastructure metadata</h2>
       <p>Hosting providers may process ordinary operational metadata under their own policies. The application does not intentionally log document contents or send them to analytics.</p>
       </article></main>

@@ -1,15 +1,17 @@
 "use client";
 
+import type { AnalysisInputs } from "@/lib/contracts";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { AlertTriangle, ArrowDownToLine, Check, ChevronDown, Clipboard, Clock3, FileText, Layers3, LockKeyhole, Printer, RotateCcw, Sparkles } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { findingForTerm, type AnalysisResponse, type AnalysisViewModel, type PublicError } from "@/lib/contracts";
-import { premiumPaidCheckoutEnabled } from "@/lib/revenue-experiment";
+import { premiumAutomatedCheckoutEnabled, premiumPaidCheckoutEnabled } from "@/lib/revenue-experiment";
 import type { ReviewDecisions, ReviewNotes, ReviewOpportunity } from "@/components/review/review-state";
 import { ReviewWorkspace } from "@/components/review/review-workspace";
 import { PremiumInterestCta } from "@/components/revenue/premium-interest-cta";
 import { PremiumCheckoutCta } from "@/components/revenue/premium-checkout-cta";
+import { PremiumAutomatedCheckout } from "@/components/revenue/premium-automated-checkout";
 import { AnalysisPlayback } from "./analysis-playback";
 import { AnalysisFingerprint } from "./analysis-fingerprint";
 import { CoverageRing } from "./coverage-ring";
@@ -25,6 +27,7 @@ interface ResultsDashboardProps {
   reporting: boolean;
   reportError: PublicError | null;
   analysisKey: string;
+  premiumInputs?: AnalysisInputs;
   onDownload: () => void;
   onNewAnalysis: () => void;
   initialSelectedFindingId?: string | null;
@@ -104,7 +107,7 @@ function TermList({ items, label, limit, reduceMotion, evidenceFor, onSelect, se
   );
 }
 
-export function ResultsDashboard({ result, stale, reporting, reportError, analysisKey, onDownload, onNewAnalysis, initialSelectedFindingId = null, initialReviewDecisions = {}, initialReviewNotes = {}, onReviewStateChange }: ResultsDashboardProps) {
+export function ResultsDashboard({ result, stale, reporting, reportError, analysisKey, premiumInputs, onDownload, onNewAnalysis, initialSelectedFindingId = null, initialReviewDecisions = {}, initialReviewNotes = {}, onReviewStateChange }: ResultsDashboardProps) {
   const reduceMotion = useReducedMotion();
   const resultsRef = useRef<HTMLElement>(null);
   const date = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(result.metadata.analyzed_at));
@@ -516,6 +519,7 @@ export function ResultsDashboard({ result, stale, reporting, reportError, analys
       <LivingReport result={result} stale={stale} />
       <PremiumInterestCta />
       {premiumPaidCheckoutEnabled() && <PremiumCheckoutCta key={analysisKey} stale={stale} />}
+      {premiumAutomatedCheckoutEnabled() && premiumInputs && <PremiumAutomatedCheckout key={analysisKey} inputs={premiumInputs} stale={stale} />}
 
       <motion.article className="export-card" data-reporting={reporting ? "active" : "idle"} variants={cardVariants}>
         <div className="report-thumbnail" aria-hidden="true"><span>RKS</span><div /><div /><div /></div>

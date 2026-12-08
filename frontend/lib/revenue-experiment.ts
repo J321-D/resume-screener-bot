@@ -45,3 +45,11 @@ export function createPremiumAnalysisCode(seed?: Uint8Array): string {
   const body = Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("").toUpperCase();
   return `RKS-${body}`;
 }
+
+
+/** Automated $9 checkout (PayPal Orders v2, server-verified). Off unless explicitly enabled. */
+export function premiumAutomatedCheckoutEnabled(
+  flag = process.env.NEXT_PUBLIC_PREMIUM_AUTOMATED_CHECKOUT,
+): boolean {
+  return flag === "1";
+}
